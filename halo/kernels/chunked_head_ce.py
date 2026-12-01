@@ -376,6 +376,11 @@ class _ChunkedSoftcappedLinearCE(torch.autograd.Function):
             torch.empty((1,), device=device, dtype=torch.float32) if (use_triton and not return_metrics) else None
         )
 
+        # For fp16 projections, keep chunk d_raw unnormalized (scale 1.0) during forward and apply inv_denom in
+        # backward alongside grad_loss so GradScaler's scale prevents tiny non-target fp16 gradients from underflowing.
+        defer_inv_denom = proj_dtype == torch.float16
+        chunk_grad_scale = torch.ones_like(inv_denom) if defer_inv_denom else inv_denom
+
         with torch.amp.autocast(device.type, enabled=False):
             w_proj = weight if weight.dtype == proj_dtype else weight.to(proj_dtype)
             b_proj = None if bias is None else (bias if bias.dtype == proj_dtype else bias.to(proj_dtype))
@@ -395,27 +400,28 @@ class _ChunkedSoftcappedLinearCE(torch.autograd.Function):
                     l_slice = loss_buf[:c_rows]
                     c_slice = correct_buf[:c_rows] if return_metrics else dummy_i64
                     e_slice = entropy_buf[:c_rows] if return_metrics else dummy_f32
-                    _chunk_softcap_ce_fwd_bwd_kernel[(c_rows,)](
-                        raw,
-                        t_c,
-                        inv_denom,
-                        l_slice,
-                        c_slice,
-                        e_slice,
-                        c_rows,
-                        vocab_size,
-                        raw.stride(0),
-                        ignore_index,
-                        logit_scale_val,
-                        softcap_val,
-                        inv_softcap_val,
-                        HAS_LOGIT_SCALE=has_logit_scale,
-                        HAS_SOFTCAP=has_softcap,
-                        SOFTCAP_IN_INPUT_DTYPE=softcap_in_input_dtype,
-                        COMPUTE_METRICS=return_metrics,
-                        COMPUTE_GRAD=needs_any_grad,
-                        BLOCK_V=_BLOCK_V,
-                    )
+                    with torch.cuda.device(device):
+                        _chunk_softcap_ce_fwd_bwd_kernel[(c_rows,)](
+                            raw,
+                            t_c,
+                            chunk_grad_scale,
+                            l_slice,
+                            c_slice,
+                            e_slice,
+                            c_rows,
+                            vocab_size,
+                            raw.stride(0),
+                            ignore_index,
+                            logit_scale_val,
+                            softcap_val,
+                            inv_softcap_val,
+                            HAS_LOGIT_SCALE=has_logit_scale,
+                            HAS_SOFTCAP=has_softcap,
+                            SOFTCAP_IN_INPUT_DTYPE=softcap_in_input_dtype,
+                            COMPUTE_METRICS=return_metrics,
+                            COMPUTE_GRAD=needs_any_grad,
+                            BLOCK_V=_BLOCK_V,
+                        )
                     loss_sum = loss_sum + l_slice.sum()
                     if return_metrics:
                         assert correct_sum is not None and entropy_sum is not None
@@ -426,7 +432,7 @@ class _ChunkedSoftcappedLinearCE(torch.autograd.Function):
                     c_loss, c_corr, c_ent, d_raw = _chunk_ce_eager_reference(
                         raw,
                         t_c,
-                        inv_denom,
+                        chunk_grad_scale,
                         logit_scale=logit_scale,
                         softcap=softcap,
                         softcap_in_input_dtype=softcap_in_input_dtype,
@@ -459,7 +465,7 @@ class _ChunkedSoftcappedLinearCE(torch.autograd.Function):
         loss = loss_sum * inv_denom
         grad_weight = grad_weight_acc.to(weight.dtype) if grad_weight_acc is not None else None
         grad_bias = grad_bias_acc.to(bias.dtype) if grad_bias_acc is not None else None
-        ctx.save_for_backward(grad_hidden, grad_weight, grad_bias)
+        ctx.save_for_backward(grad_hidden, grad_weight, grad_bias, inv_denom if defer_inv_denom else None)
         if return_metrics:
             ctx.mark_non_differentiable(correct_sum, entropy_sum)
             return loss, correct_sum, entropy_sum
@@ -468,8 +474,10 @@ class _ChunkedSoftcappedLinearCE(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_loss: torch.Tensor, _grad_correct, _grad_entropy):
-        grad_hidden, grad_weight, grad_bias = ctx.saved_tensors
+        grad_hidden, grad_weight, grad_bias, deferred_inv_denom = ctx.saved_tensors
         scale = grad_loss.reshape(()).to(torch.float32)
+        if deferred_inv_denom is not None:
+            scale = scale * deferred_inv_denom.reshape(()).to(torch.float32)
         gh = _scale_saved_grad(grad_hidden, scale)
         gw = _scale_saved_grad(grad_weight, scale)
         gb = _scale_saved_grad(grad_bias, scale)

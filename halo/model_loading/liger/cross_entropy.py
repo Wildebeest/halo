@@ -506,10 +506,12 @@ def build_composite_ce_forward(
         extra = dict(explicit.pop(var_kw_name, {})) if var_kw_name is not None else {}
 
         labels = explicit.get("labels", extra.get("labels"))
+        shift_labels = explicit.get("shift_labels", extra.get("shift_labels"))
         logits_to_keep = explicit.get("logits_to_keep", extra.get("logits_to_keep", 0))
         return_dict = explicit.get("return_dict", extra.get("return_dict", None))
         if (
             labels is None
+            or shift_labels is not None
             or not isinstance(labels, torch.Tensor)
             or labels.ndim != 2
             or not (isinstance(logits_to_keep, int) and not isinstance(logits_to_keep, bool) and logits_to_keep == 0)

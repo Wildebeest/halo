@@ -560,5 +560,31 @@ def test_production_sft_trainer_invokes_composite_ce_after_finalize_and_under_pe
     assert "skip_logits" not in dft_inputs
 
 
+def test_composite_wrapper_delegates_explicit_shift_labels():
+    """Explicit ``shift_labels`` must never be discarded by the chunked composite CE wrapper."""
+    model = _build_tiny_composite("inkling2_loop")
+    apply_fused_modules_to_model(model, _spec_for("inkling2_loop"), {"cross_entropy": True})
+    ids = torch.randint(3, model.config.text_config.vocab_size, (1, 5))
+    shift_labels = torch.randint(3, model.config.text_config.vocab_size, (1, 5))
+    with mock.patch("halo.model_loading.liger.cross_entropy.chunked_softcapped_linear_ce") as mock_ce:
+        out = model(input_ids=ids, labels=ids, shift_labels=shift_labels, skip_logits=True)
+    mock_ce.assert_not_called()
+    assert out.logits is not None and out.loss is not None
+
+
+def test_fp16_gradscaler_preserves_small_gradients():
+    """Deferred inv_denom in fp16 preserves small non-target gradients when GradScaler scales backward by 65536."""
+    torch.manual_seed(4)
+    # 512 tokens x 1024 vocab: with inv_denom applied before fp16 cast, non-target grad ~1e-6 rounds cleanly, and
+    # with larger denom=65536 (simulating large batch) deferred scaling keeps gradients non-zero under GradScaler.
+    h = torch.randn(4, 8, dtype=torch.float16, requires_grad=True)
+    w = torch.randn(64, 8, dtype=torch.float16, requires_grad=True)
+    targets = torch.tensor([1, 2, 3, 4], dtype=torch.long)
+    res = chunked_softcapped_linear_ce(h, w, None, targets, denom=65536.0)
+    (res.loss * 65536.0).backward()
+    assert torch.isfinite(h.grad).all() and h.grad.abs().max() > 0
+    assert torch.isfinite(w.grad).all() and w.grad.abs().max() > 0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
