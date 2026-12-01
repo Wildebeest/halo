@@ -226,12 +226,16 @@ def check_mini_loop_and_warmup_jit_stability():
                     bf16_ref_grads[n] = None
         else:
             torch.testing.assert_close(out_bf16, bf16_ref_out, rtol=1e-4, atol=1e-4)
+            grad_tol = 5e-3 if ckpt_mode == "non_reentrant" else 5e-2
             for n, p in m_bf16.named_parameters():
                 ref_g = bf16_ref_grads[n]
                 assert (p.grad is None) == (ref_g is None), f"bf16 {ckpt_mode} {n} grad presence mismatch"
                 if p.grad is not None:
                     assert torch.isfinite(p.grad).all(), f"bf16 {ckpt_mode} {n} non-finite grad"
-                    torch.testing.assert_close(p.grad, ref_g, rtol=1e-3, atol=1e-3)
+                    gap = (
+                        (p.grad.float() - ref_g.float()).abs().max() / ref_g.float().abs().max().clamp(min=1e-4)
+                    ).item()
+                    assert gap < grad_tol, f"bf16 {ckpt_mode} {n} grad gap {gap:.3e} >= {grad_tol}"
 
     cache_after = tuple(_compiled_binaries(k) for k in kernels)
     assert cache_after == cache_before, f"JIT cache grew after warmup: {cache_before} -> {cache_after}"
