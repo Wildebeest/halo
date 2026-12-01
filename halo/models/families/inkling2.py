@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import math
+import threading
 
 import torch
 import torch.nn as nn
@@ -77,12 +78,106 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     return (1 - forget_gate) * hidden_states + message_gate * message
 
 
+# Per-forward cache stack for ``Inkling2LoopMessageAttentionResidual``: in each looped pass all looped layers attend
+# over the exact same ``(block_states, partial_block_states)``, so the normalized fp32 stack is built once per pass
+# and released as soon as ``Inkling2LoopTextModel.forward`` returns.
+_message_norm_local = threading.local()
+_MESSAGE_MEMO_WRAPPED_ATTR = "_halo_message_memo_wrapped"
+
+
+def _message_norm_stack() -> list[dict[int, tuple]]:
+    stack = getattr(_message_norm_local, "stack", None)
+    if stack is None:
+        stack = _message_norm_local.stack = []
+    return stack
+
+
+def _is_reusable_message_norm(norm: nn.Module) -> bool:
+    """True only for an unmodified stock ``Inkling2LoopUnweightedRMSNorm`` with no local or global module hooks."""
+    nn_mod = torch.nn.modules.module
+    return (
+        type(norm) is inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm
+        and "forward" not in norm.__dict__
+        and not norm._parameters
+        and not norm._buffers
+        and not norm._forward_hooks
+        and not norm._forward_pre_hooks
+        and not norm._backward_hooks
+        and not norm._backward_pre_hooks
+        and not nn_mod._global_forward_hooks
+        and not nn_mod._global_forward_pre_hooks
+        and not nn_mod._global_backward_hooks
+        and not nn_mod._global_backward_pre_hooks
+    )
+
+
+def _message_residual_memo_scope(upstream):
+    """Scope the per-pass normalized-state cache to one ``Inkling2LoopTextModel.forward`` call."""
+
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        if torch.compiler.is_compiling():
+            return upstream(self, *args, **kwargs)
+        stack = _message_norm_stack()
+        memo: dict[int, tuple] = {}
+        stack.append(memo)
+        try:
+            return upstream(self, *args, **kwargs)
+        finally:
+            memo.clear()
+            stack.pop()
+
+    setattr(forward, _MESSAGE_MEMO_WRAPPED_ATTR, True)
+    return forward
+
+
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
-    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
-    stacked_states = self.norm(stacked_states)
+    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads.
+
+    Within an ``Inkling2LoopTextModel.forward`` pass, every looped layer reads the same ``(block_states,
+    partial_block_states)``; reusing their normalized fp32 stack avoids 11 redundant concatenations, normalizations,
+    and saved fp32 activation copies per pass."""
+    memo = None
+    if (
+        not torch.compiler.is_compiling()
+        and not block_states.is_inference()
+        and not partial_block_states.is_inference()
+        and _is_reusable_message_norm(self.norm)
+    ):
+        stack = _message_norm_stack()
+        memo = stack[-1] if stack else None
+    stacked_states: torch.Tensor | None = None
+    if memo is not None:
+        entry = memo.get(id(self))
+        grad_on = torch.is_grad_enabled()
+        eps = getattr(self.norm, "eps", None)
+        if (
+            entry is not None
+            and entry[0] is block_states
+            and entry[1] is partial_block_states
+            and entry[2] == block_states._version
+            and entry[3] == partial_block_states._version
+            and entry[4] is grad_on
+            and entry[5] is self.norm
+            and entry[6] == eps
+        ):
+            stacked_states = entry[7]
+    if stacked_states is None:
+        stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
+        stacked_states = self.norm(stacked_states)
+        if memo is not None:
+            memo[id(self)] = (
+                block_states,
+                partial_block_states,
+                block_states._version,
+                partial_block_states._version,
+                torch.is_grad_enabled(),
+                self.norm,
+                getattr(self.norm, "eps", None),
+                stacked_states,
+            )
     hidden_size = stacked_states.shape[-1]
     queries = self.query[loop_layer_idx].float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
@@ -345,6 +440,9 @@ def apply_inkling2_patches() -> None:
     if message_residual.forward is not _message_attention_residual_forward:
         patch_layer_forward(message_residual, _message_attention_residual_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
+    loop_text_model = inkling2_loop_modeling.Inkling2LoopTextModel
+    if not getattr(loop_text_model.forward, _MESSAGE_MEMO_WRAPPED_ATTR, False):
+        patch_layer_forward(loop_text_model, _message_residual_memo_scope(loop_text_model.forward))
     # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
