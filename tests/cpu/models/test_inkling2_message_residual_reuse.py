@@ -13,7 +13,6 @@ from transformers.models.inkling2_loop.configuration_inkling2_loop import Inklin
 from transformers.models.inkling2_loop.modeling_inkling2_loop import (
     Inkling2LoopForConditionalGeneration,
     Inkling2LoopTextModel,
-    Inkling2LoopUnweightedRMSNorm,
 )
 
 from halo.models.families import inkling2 as inkling2_patches
@@ -108,17 +107,28 @@ def test_full_model_matches_uncached_across_checkpoint_modes_and_counts_stock_mi
     finally:
         ref_hook.remove()
 
-    # Count stock norm executions on opt_model without replacing norm.forward on the instance.
+    # Count stock norm executions on opt_model without modifying Inkling2LoopUnweightedRMSNorm.forward.
     norm_calls = 0
-    orig_stock_forward = Inkling2LoopUnweightedRMSNorm.forward
+    in_message_input = False
+    orig_rsqrt = torch.rsqrt
+    orig_msg_forward = opt_model.model.language_model.message_input.forward
 
-    def counted_stock_forward(self_norm, x):
+    def tracked_msg_forward(*args, **kwargs):
+        nonlocal in_message_input
+        in_message_input = True
+        try:
+            return orig_msg_forward(*args, **kwargs)
+        finally:
+            in_message_input = False
+
+    def counted_rsqrt(x, *args, **kwargs):
         nonlocal norm_calls
-        if self_norm is opt_model.model.language_model.message_input.norm:
+        if in_message_input:
             norm_calls += 1
-        return orig_stock_forward(self_norm, x)
+        return orig_rsqrt(x, *args, **kwargs)
 
-    monkeypatch.setattr(Inkling2LoopUnweightedRMSNorm, "forward", counted_stock_forward)
+    monkeypatch.setattr(opt_model.model.language_model.message_input, "forward", tracked_msg_forward)
+    monkeypatch.setattr(torch, "rsqrt", counted_rsqrt)
     opt_out = opt_model(input_ids=input_ids, labels=labels)
     opt_out.loss.backward()
 

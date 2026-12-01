@@ -14,9 +14,16 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.attention_residual import (
+    MAX_FUSED_QUERIES,
+    attn_residual_kernel_enabled,
+    fused_attention_residual,
+    warm_attention_residual_kernels,
+)
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -46,11 +53,73 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     return logits, weights * self.routed_scaling_factor, indices
 
 
+_UPSTREAM_UNWEIGHTED_RMS_NORM_FORWARDS = {
+    inkling2_modeling.Inkling2UnweightedRMSNorm: inkling2_modeling.Inkling2UnweightedRMSNorm.forward,
+    inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm: inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm.forward,
+}
+
+
+def _is_stock_unweighted_rms_norm(norm: nn.Module) -> bool:
+    """True only for an unmodified stock Inkling 2 unweighted RMSNorm with no class/instance override or hooks."""
+    nn_mod = torch.nn.modules.module
+    cls = type(norm)
+    expected_forward = _UPSTREAM_UNWEIGHTED_RMS_NORM_FORWARDS.get(cls)
+    return (
+        expected_forward is not None
+        and cls.forward is expected_forward
+        and "forward" not in norm.__dict__
+        and not norm._parameters
+        and not norm._buffers
+        and not norm._forward_hooks
+        and not norm._forward_pre_hooks
+        and not norm._backward_hooks
+        and not norm._backward_pre_hooks
+        and not nn_mod._global_forward_hooks
+        and not nn_mod._global_forward_pre_hooks
+        and not nn_mod._global_backward_hooks
+        and not nn_mod._global_backward_pre_hooks
+    )
+
+
+def _is_plain_tensor(tensor: torch.Tensor) -> bool:
+    t = type(tensor)
+    if t is torch.Tensor:
+        return True
+    return t is nn.Parameter and type(tensor.data) is torch.Tensor
+
+
+def _can_use_fused_attention_residual(
+    norm: nn.Module,
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+) -> bool:
+    if (
+        not attn_residual_kernel_enabled()
+        or torch.compiler.is_compiling()
+        or torch.is_autocast_enabled("cuda")
+        or not block_states.is_cuda
+        or partial_block_states.device != block_states.device
+        or queries.device != block_states.device
+        or not (
+            _is_plain_tensor(block_states) and _is_plain_tensor(partial_block_states) and _is_plain_tensor(queries)
+        )
+        or not _is_stock_unweighted_rms_norm(norm)
+    ):
+        return False
+    hidden_size = partial_block_states.shape[-1]
+    if hidden_size <= 0 or queries.numel() % hidden_size != 0:
+        return False
+    num_queries = queries.numel() // hidden_size
+    return 1 <= num_queries <= MAX_FUSED_QUERIES
+
+
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
-    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
-    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls."""
+    """Each position's queries attend over its block states. On CUDA runs the streaming Triton kernel (reading native
+    ``block_states`` and ``partial_block_states`` directly without materializing a 4D FP32 stack); elsewhere runs
+    two plain matmuls and a softmax over the blocks."""
+    if _can_use_fused_attention_residual(self.norm, block_states, partial_block_states, self.query):
+        return fused_attention_residual(block_states, partial_block_states, self.query, eps=self.norm.eps).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -93,22 +162,8 @@ def _message_norm_stack() -> list[dict[int, tuple]]:
 
 
 def _is_reusable_message_norm(norm: nn.Module) -> bool:
-    """True only for an unmodified stock ``Inkling2LoopUnweightedRMSNorm`` with no local or global module hooks."""
-    nn_mod = torch.nn.modules.module
-    return (
-        type(norm) is inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm
-        and "forward" not in norm.__dict__
-        and not norm._parameters
-        and not norm._buffers
-        and not norm._forward_hooks
-        and not norm._forward_pre_hooks
-        and not norm._backward_hooks
-        and not norm._backward_pre_hooks
-        and not nn_mod._global_forward_hooks
-        and not nn_mod._global_forward_pre_hooks
-        and not nn_mod._global_backward_hooks
-        and not nn_mod._global_backward_pre_hooks
-    )
+    """True only for an unmodified stock ``Inkling2LoopUnweightedRMSNorm`` with no class/instance override or hooks."""
+    return type(norm) is inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm and _is_stock_unweighted_rms_norm(norm)
 
 
 def _message_residual_memo_scope(upstream):
@@ -133,12 +188,11 @@ def _message_residual_memo_scope(upstream):
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads.
-
-    Within an ``Inkling2LoopTextModel.forward`` pass, every looped layer reads the same ``(block_states,
-    partial_block_states)``; reusing their normalized fp32 stack avoids 11 redundant concatenations, normalizations,
-    and saved fp32 activation copies per pass."""
+    pass's block states, as :func:`_block_attention_residual_forward`. On CUDA runs the streaming Triton kernel with
+    zero 4D FP32 materialization; on CPU/fallback reuses the normalized FP32 stack once per looped pass."""
+    layer_queries = self.query[loop_layer_idx]
+    if _can_use_fused_attention_residual(self.norm, block_states, partial_block_states, layer_queries):
+        return fused_attention_residual(block_states, partial_block_states, layer_queries, eps=self.norm.eps)
     memo = None
     if (
         not torch.compiler.is_compiling()
@@ -420,8 +474,41 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
 
 
+_RESIDUAL_CLASSES = (
+    inkling2_modeling.Inkling2BlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual,
+)
+
+
+def _warm_inkling2_attention_residual(model: nn.Module) -> None:
+    """Compile the attention-residual Triton kernels at load time for each query count present on ``model``."""
+    if not attn_residual_kernel_enabled() or not torch.cuda.is_available():
+        return
+    device: torch.device | None = None
+    query_counts: set[int] = set()
+    for module in model.modules():
+        if not isinstance(module, _RESIDUAL_CLASSES):
+            continue
+        q = getattr(module, "query", None)
+        if not isinstance(q, torch.Tensor):
+            continue
+        if q.is_cuda:
+            device = q.device
+        if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual):
+            query_counts.add(int(q.shape[1]))
+        else:
+            query_counts.add(1 if q.ndim == 1 else int(q.shape[0]))
+    if not query_counts:
+        return
+    if device is None:
+        device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    warm_attention_residual_kernels(device=device, query_counts=tuple(sorted(query_counts)))
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    register_kernel_warmup(_warm_inkling2_attention_residual)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

@@ -1,10 +1,5 @@
 """Host-sync-free chunked linear cross-entropy with optional logit scale, softcap, and exact on-device accuracy/entropy.
-
-Avoids materializing the full ``[N, V]`` fp32 logits plane (up to 78 GiB on 32k × 200k vocab) by processing ``CHUNK``
-rows at a time, computing loss, metrics, and in-place ``d_raw`` inside a single two-pass Triton kernel, and projecting
-``d_hidden`` (and ``d_weight`` / ``d_bias`` when trainable) immediately per chunk. Zero host-GPU synchronization when
-``denom`` is ``None`` or a same-device tensor.
-"""
+Processes hidden states in row chunks through a two-pass Triton kernel without materializing full ``[N, V]`` logits."""
 
 from __future__ import annotations
 
