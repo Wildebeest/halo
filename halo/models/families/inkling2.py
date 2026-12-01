@@ -20,6 +20,15 @@ from halo.kernels.attention_residual import (
     fused_attention_residual,
     warm_attention_residual_kernels,
 )
+from halo.kernels.short_conv import (
+    _can_launch_triton_short_conv as _can_launch_short_conv_kernel,
+)
+from halo.kernels.short_conv import (
+    fused_dynamic_short_conv,
+    fused_static_short_conv,
+    short_conv_kernel_enabled,
+    warm_short_conv_kernels,
+)
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -352,13 +361,60 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
+def _is_stock_depthwise_conv1d(conv1d: nn.Module, hidden_size: int, kernel_size: int) -> bool:
+    """True only for an unmodified bias-free depthwise ``nn.Conv1d`` with no hooks or custom forward."""
+    nn_mod = torch.nn.modules.module
+    return (
+        type(conv1d) is nn.Conv1d
+        and type(conv1d).forward is nn.Conv1d.forward
+        and "forward" not in conv1d.__dict__
+        and conv1d.bias is None
+        and conv1d.groups == hidden_size
+        and conv1d.stride == (1,)
+        and conv1d.dilation == (1,)
+        and conv1d.weight.shape == (hidden_size, 1, kernel_size)
+        and not conv1d._forward_hooks
+        and not conv1d._forward_pre_hooks
+        and not conv1d._backward_hooks
+        and not conv1d._backward_pre_hooks
+        and not nn_mod._global_forward_hooks
+        and not nn_mod._global_forward_pre_hooks
+        and not nn_mod._global_backward_hooks
+        and not nn_mod._global_backward_pre_hooks
+    )
+
+
 def _short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
-    one document runs the upstream forward."""
+    """On CUDA (without KV cache), runs the fused streaming Triton short convolution directly in ``[B, S, H]`` with
+    zero FP32 transposes while honoring ``conv_mask``, packed ``document_positions``, and ``seq_idx``. Elsewhere keeps
+    the upstream / packed-row fallback."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if cache is None and hidden_states.dim() == 3:
+            hidden_size = hidden_states.shape[-1]
+            doc_positions = self.document_positions if taps else None
+            seq_idx = kwargs.get("seq_idx")
+            if _is_stock_depthwise_conv1d(self.conv1d, hidden_size, self.conv_kernel_size):
+                weight_hk = self.conv1d.weight.squeeze(1)
+                if _can_launch_short_conv_kernel(
+                    hidden_states,
+                    weight_hk,
+                    None,
+                    conv_mask,
+                    doc_positions,
+                    seq_idx,
+                    self.conv_kernel_size,
+                    weight_reversed=True,
+                ):
+                    return fused_static_short_conv(
+                        hidden_states,
+                        weight_hk,
+                        conv_mask=conv_mask,
+                        document_positions=doc_positions,
+                        seq_idx=seq_idx,
+                    )
         if not taps:
             return upstream(
                 self,
@@ -385,12 +441,41 @@ def _short_convolution_forward(upstream):
 
 
 def _dynamic_short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
-    document; a row holding one document runs the upstream forward."""
+    """On CUDA (without KV cache), runs the fused streaming Triton dynamic short convolution without materializing the
+    5D FP32 ``[B, S, num_heads, head_dim, K]`` window/weight tensors, honoring ``conv_mask``, packed documents, and
+    ``seq_idx``. Elsewhere keeps the upstream / packed-row fallback."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if cache is None and hidden_states.dim() == 3:
+            batch_size, seq_len, hidden_size = hidden_states.shape
+            doc_positions = self.document_positions if taps else None
+            seq_idx = kwargs.get("seq_idx")
+            if (
+                self.num_heads > 0
+                and hidden_size % self.num_heads == 0
+                and _can_launch_short_conv_kernel(
+                    hidden_states,
+                    self.static_weight,
+                    None,
+                    conv_mask,
+                    doc_positions,
+                    seq_idx,
+                    self.conv_kernel_size,
+                )
+            ):
+                dyn_weights = self.weight_proj(dynamic_input).reshape(
+                    batch_size, seq_len, self.num_heads, self.conv_kernel_size
+                )
+                return fused_dynamic_short_conv(
+                    hidden_states,
+                    self.static_weight,
+                    dyn_weights,
+                    conv_mask=conv_mask,
+                    document_positions=doc_positions,
+                    seq_idx=seq_idx,
+                )
         if not taps:
             return upstream(
                 self,
@@ -506,9 +591,74 @@ def _warm_inkling2_attention_residual(model: nn.Module) -> None:
     warm_attention_residual_kernels(device=device, query_counts=tuple(sorted(query_counts)))
 
 
+_STATIC_SHORT_CONV_CLASSES = (
+    inkling2_modeling.Inkling2ShortConvolution,
+    inkling2_loop_modeling.Inkling2LoopShortConvolution,
+)
+_DYNAMIC_SHORT_CONV_CLASSES = (
+    inkling2_modeling.Inkling2DynamicShortConvolution,
+    inkling2_loop_modeling.Inkling2LoopDynamicShortConvolution,
+)
+
+
+def _warm_inkling2_short_conv(model: nn.Module) -> None:
+    """Compile the short-convolution Triton kernels at load time for each signature present on ``model``, grouped by
+    device and covering both the model's activation dtype and each layer's weight dtype."""
+    if not short_conv_kernel_enabled() or not torch.cuda.is_available():
+        return
+    act_dtypes: set[torch.dtype] = set()
+    for module in model.modules():
+        if isinstance(module, (nn.Embedding, nn.Linear)):
+            weight = getattr(module, "weight", None)
+            if isinstance(weight, torch.Tensor) and weight.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                act_dtypes.add(weight.dtype)
+                if len(act_dtypes) >= 2:
+                    break
+    by_device: dict[torch.device, list[tuple[bool, int, int, int, torch.dtype, torch.dtype, torch.dtype, bool]]] = {}
+    default_device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    for module in model.modules():
+        if isinstance(module, _STATIC_SHORT_CONV_CLASSES):
+            w = module.conv1d.weight
+            dev = w.device if w.is_cuda else default_device
+            for x_dtype in act_dtypes | {w.dtype}:
+                by_device.setdefault(dev, []).append(
+                    (
+                        False,
+                        int(module.conv_kernel_size),
+                        int(w.shape[0]),
+                        1,
+                        x_dtype,
+                        w.dtype,
+                        x_dtype,
+                        bool(w.requires_grad),
+                    )
+                )
+        elif isinstance(module, _DYNAMIC_SHORT_CONV_CLASSES):
+            w = module.static_weight
+            dev = w.device if w.is_cuda else default_device
+            proj_w = getattr(module.weight_proj, "weight", None)
+            dyn_dtype = proj_w.dtype if isinstance(proj_w, torch.Tensor) else w.dtype
+            for x_dtype in act_dtypes | {dyn_dtype}:
+                by_device.setdefault(dev, []).append(
+                    (
+                        True,
+                        int(module.conv_kernel_size),
+                        int(w.shape[1]),
+                        int(module.num_heads),
+                        x_dtype,
+                        w.dtype,
+                        dyn_dtype,
+                        bool(w.requires_grad),
+                    )
+                )
+    for dev, specs in by_device.items():
+        warm_short_conv_kernels(specs, device=dev)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     register_kernel_warmup(_warm_inkling2_attention_residual)
+    register_kernel_warmup(_warm_inkling2_short_conv)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
