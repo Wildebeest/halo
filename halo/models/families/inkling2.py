@@ -20,6 +20,21 @@ from halo.kernels.attention_residual import (
     fused_attention_residual,
     warm_attention_residual_kernels,
 )
+from halo.kernels.l2_clip import (
+    can_use_fused_unweighted_rms_norm,
+    fused_l2_clip,
+    fused_sigmoid_mul,
+    fused_unweighted_rms_norm,
+    l2_clip_kernel_enabled,
+    warm_l2_clip_kernels,
+)
+from halo.kernels.message_gate import (
+    can_use_fused_message_gate,
+    fused_message_gate_blend,
+    fused_message_gate_norm_cat,
+    message_gate_kernel_enabled,
+    warm_message_gate_kernels,
+)
 from halo.kernels.short_conv import (
     _can_launch_triton_short_conv as _can_launch_short_conv_kernel,
 )
@@ -66,27 +81,112 @@ _UPSTREAM_UNWEIGHTED_RMS_NORM_FORWARDS = {
     inkling2_modeling.Inkling2UnweightedRMSNorm: inkling2_modeling.Inkling2UnweightedRMSNorm.forward,
     inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm: inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm.forward,
 }
+_UPSTREAM_L2_CLIP_FORWARDS = {
+    inkling2_modeling.Inkling2L2Clip: inkling2_modeling.Inkling2L2Clip.forward,
+    inkling2_loop_modeling.Inkling2LoopL2Clip: inkling2_loop_modeling.Inkling2LoopL2Clip.forward,
+}
+_UPSTREAM_LOG_SCALE_FORWARDS = {
+    inkling2_modeling.Inkling2LogScale: inkling2_modeling.Inkling2LogScale.forward,
+    inkling2_loop_modeling.Inkling2LoopLogScale: inkling2_loop_modeling.Inkling2LoopLogScale.forward,
+}
 
 
-def _is_stock_unweighted_rms_norm(norm: nn.Module) -> bool:
-    """True only for an unmodified stock Inkling 2 unweighted RMSNorm with no class/instance override or hooks."""
+def _has_no_module_hooks(mod: nn.Module) -> bool:
     nn_mod = torch.nn.modules.module
-    cls = type(norm)
-    expected_forward = _UPSTREAM_UNWEIGHTED_RMS_NORM_FORWARDS.get(cls)
     return (
-        expected_forward is not None
-        and cls.forward is expected_forward
-        and "forward" not in norm.__dict__
-        and not norm._parameters
-        and not norm._buffers
-        and not norm._forward_hooks
-        and not norm._forward_pre_hooks
-        and not norm._backward_hooks
-        and not norm._backward_pre_hooks
+        not mod._forward_hooks
+        and not mod._forward_pre_hooks
+        and not mod._backward_hooks
+        and not mod._backward_pre_hooks
         and not nn_mod._global_forward_hooks
         and not nn_mod._global_forward_pre_hooks
         and not nn_mod._global_backward_hooks
         and not nn_mod._global_backward_pre_hooks
+    )
+
+
+def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Fused Triton unweighted RMSNorm on CUDA; exact upstream FP32 fallback elsewhere."""
+    if can_use_fused_unweighted_rms_norm(hidden_states):
+        return fused_unweighted_rms_norm(hidden_states, eps=self.eps)
+    input_dtype = hidden_states.dtype
+    hidden_states = hidden_states.float()
+    hidden_states = hidden_states * torch.rsqrt(hidden_states.square().mean(-1, keepdim=True) + self.eps)
+    return hidden_states.to(input_dtype)
+
+
+def _l2_clip_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Fused Triton ``Inkling2[Loop]L2Clip`` on CUDA; exact upstream fallback elsewhere."""
+    return fused_l2_clip(hidden_states, threshold=self.threshold)
+
+
+def _scaled_l2_clip_forward(
+    self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Fused Triton ``Inkling2[Loop]ScaledL2Clip`` on CUDA; exact upstream fallback elsewhere."""
+    return fused_l2_clip(hidden_states, threshold=self.threshold, scale=self.scale)
+
+
+def _is_stock_l2_clip(mod: nn.Module) -> bool:
+    cls = type(mod)
+    expected = _UPSTREAM_L2_CLIP_FORWARDS.get(cls)
+    return (
+        expected is not None
+        and cls.forward in (expected, _l2_clip_forward)
+        and "forward" not in mod.__dict__
+        and not mod._parameters
+        and not mod._buffers
+        and _has_no_module_hooks(mod)
+    )
+
+
+def _is_stock_log_scale(mod: nn.Module) -> bool:
+    cls = type(mod)
+    expected = _UPSTREAM_LOG_SCALE_FORWARDS.get(cls)
+    return (
+        expected is not None
+        and cls.forward is expected
+        and "forward" not in mod.__dict__
+        and not mod._parameters
+        and not mod._buffers
+        and _has_no_module_hooks(mod)
+    )
+
+
+def _log_scaled_l2_clip_forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+    """Fused Triton ``Inkling2[Loop]LogScaledL2Clip`` preserving the intermediate input-dtype cast."""
+    if position_ids is not None and _is_stock_l2_clip(self.l2_clip) and _is_stock_log_scale(self.log_scale):
+        return fused_l2_clip(
+            hidden_states,
+            threshold=self.l2_clip.threshold,
+            scale=self.scale,
+            position_ids=position_ids,
+            log_scaling_alpha=self.log_scale.log_scaling_alpha,
+            log_scaling_n_floor=self.log_scale.log_scaling_n_floor,
+        )
+    input_dtype = hidden_states.dtype
+    hidden_states = self.l2_clip(hidden_states.float() * self.scale.float()).to(input_dtype)
+    return self.log_scale(hidden_states, position_ids)
+
+
+def _gated_output_projection_forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Fused ``sigmoid(gate_proj(hidden_states)) * attn_output`` around unchanged ``gate_proj`` and ``linear`` calls."""
+    gate_raw = self.gate_proj(hidden_states)
+    attn_output = fused_sigmoid_mul(attn_output, gate_raw)
+    return self.linear(attn_output)
+
+
+def _is_stock_unweighted_rms_norm(norm: nn.Module) -> bool:
+    """True only for an unmodified stock Inkling 2 unweighted RMSNorm with no class/instance override or hooks."""
+    cls = type(norm)
+    expected_forward = _UPSTREAM_UNWEIGHTED_RMS_NORM_FORWARDS.get(cls)
+    return (
+        expected_forward is not None
+        and cls.forward in (expected_forward, _unweighted_rms_norm_forward)
+        and "forward" not in norm.__dict__
+        and not norm._parameters
+        and not norm._buffers
+        and _has_no_module_hooks(norm)
     )
 
 
@@ -146,8 +246,35 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts."""
+    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. On CUDA runs streaming Triton kernels around the
+    three unchanged projection modules (preserving PEFT/FSDP2 hooks); elsewhere runs the eager FP32 path."""
+    down_w = getattr(self.down_proj, "weight", None)
+    forget_w = getattr(self.forget_gate_proj, "weight", None)
+    msg_w = getattr(self.message_gate_proj, "weight", None)
+    if (
+        isinstance(down_w, torch.Tensor)
+        and isinstance(forget_w, torch.Tensor)
+        and isinstance(msg_w, torch.Tensor)
+        and _is_stock_unweighted_rms_norm(self.norm)
+        and can_use_fused_message_gate(hidden_states, message, down_w.dtype)
+    ):
+        # Preserve shared FP32 autograd nodes when state inputs are lower precision (no-op when already FP32 on Mini).
+        if hidden_states.dtype != torch.float32:
+            hidden_states = hidden_states.float()
+        if message.dtype != torch.float32:
+            message = message.float()
+        gate_in = fused_message_gate_norm_cat(hidden_states, message, eps=self.norm.eps, out_dtype=down_w.dtype)
+        gate_hidden = self.down_proj(gate_in)
+        if forget_w.dtype == msg_w.dtype:
+            proj_in = gate_hidden if gate_hidden.dtype == forget_w.dtype else gate_hidden.to(forget_w.dtype)
+            forget_raw = self.forget_gate_proj(proj_in)
+            message_raw = self.message_gate_proj(proj_in)
+        else:
+            forget_in = gate_hidden if gate_hidden.dtype == forget_w.dtype else gate_hidden.to(forget_w.dtype)
+            message_in = gate_hidden if gate_hidden.dtype == msg_w.dtype else gate_hidden.to(msg_w.dtype)
+            forget_raw = self.forget_gate_proj(forget_in)
+            message_raw = self.message_gate_proj(message_in)
+        return fused_message_gate_blend(forget_raw, message_raw, hidden_states, message)
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
@@ -414,6 +541,7 @@ def _short_convolution_forward(upstream):
                         conv_mask=conv_mask,
                         document_positions=doc_positions,
                         seq_idx=seq_idx,
+                        _validated=True,
                     )
         if not taps:
             return upstream(
@@ -475,6 +603,7 @@ def _dynamic_short_convolution_forward(upstream):
                     conv_mask=conv_mask,
                     document_positions=doc_positions,
                     seq_idx=seq_idx,
+                    _base_validated=True,
                 )
         if not taps:
             return upstream(
@@ -544,9 +673,29 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
+    verify_upstream_parameters(
+        cls("UnweightedRMSNorm").forward, ("self", "hidden_states"), "_unweighted_rms_norm_forward"
+    )
+    verify_upstream_parameters(cls("L2Clip").forward, ("self", "hidden_states"), "_l2_clip_forward")
+    verify_upstream_parameters(
+        cls("ScaledL2Clip").forward, ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
+    )
+    verify_upstream_parameters(
+        cls("LogScaledL2Clip").forward, ("self", "hidden_states", "position_ids"), "_log_scaled_l2_clip_forward"
+    )
+    verify_upstream_parameters(
+        cls("GatedOutputProjection").forward,
+        ("self", "attn_output", "hidden_states"),
+        "_gated_output_projection_forward",
+    )
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
+    patch_layer_forward(cls("UnweightedRMSNorm"), _unweighted_rms_norm_forward)
+    patch_layer_forward(cls("L2Clip"), _l2_clip_forward)
+    patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward)
+    patch_layer_forward(cls("LogScaledL2Clip"), _log_scaled_l2_clip_forward)
+    patch_layer_forward(cls("GatedOutputProjection"), _gated_output_projection_forward)
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )
@@ -655,10 +804,83 @@ def _warm_inkling2_short_conv(model: nn.Module) -> None:
         warm_short_conv_kernels(specs, device=dev)
 
 
+def _warm_inkling2_message_gate(model: nn.Module) -> None:
+    """Compile the message-gate Triton kernels at load time for each device and projection dtype on ``model``."""
+    if not message_gate_kernel_enabled() or not torch.cuda.is_available():
+        return
+    default_device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    by_device: dict[torch.device, set[torch.dtype]] = {}
+    for module in model.modules():
+        if not isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate):
+            continue
+        for proj in (module.down_proj, module.forget_gate_proj, module.message_gate_proj):
+            w = getattr(proj, "weight", None)
+            if isinstance(w, torch.Tensor) and w.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                dev = w.device if w.is_cuda else default_device
+                by_device.setdefault(dev, set()).add(w.dtype)
+    for dev, proj_dtypes in by_device.items():
+        warm_message_gate_kernels(device=dev, proj_dtypes=tuple(sorted(proj_dtypes, key=str)))
+
+
+_CLIP_NORM_CLASSES = (
+    inkling2_modeling.Inkling2UnweightedRMSNorm,
+    inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm,
+    inkling2_modeling.Inkling2L2Clip,
+    inkling2_loop_modeling.Inkling2LoopL2Clip,
+    inkling2_modeling.Inkling2ScaledL2Clip,
+    inkling2_loop_modeling.Inkling2LoopScaledL2Clip,
+    inkling2_modeling.Inkling2LogScaledL2Clip,
+    inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip,
+    inkling2_modeling.Inkling2GatedOutputProjection,
+    inkling2_loop_modeling.Inkling2LoopGatedOutputProjection,
+)
+
+
+def _warm_inkling2_l2_clip(model: nn.Module) -> None:
+    """Compile the L2Clip, UnweightedRMSNorm, and GatedOutputProjection Triton kernels at load time."""
+    if not l2_clip_kernel_enabled() or not torch.cuda.is_available():
+        return
+    default_device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    has_clip = False
+    act_dtypes: set[torch.dtype] = set()
+    scale_dtypes: set[torch.dtype] = set()
+    devices: set[torch.device] = set()
+    for module in model.modules():
+        if isinstance(module, (nn.Embedding, nn.Linear)):
+            w = getattr(module, "weight", None)
+            if isinstance(w, torch.Tensor) and w.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                act_dtypes.add(w.dtype)
+                if w.is_cuda:
+                    devices.add(w.device)
+        elif isinstance(module, _CLIP_NORM_CLASSES):
+            has_clip = True
+            sc = getattr(module, "scale", None)
+            if isinstance(sc, torch.Tensor) and sc.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                scale_dtypes.add(sc.dtype)
+                if sc.is_cuda:
+                    devices.add(sc.device)
+    if not has_clip:
+        return
+    if not devices:
+        devices.add(default_device)
+    if not act_dtypes:
+        act_dtypes.add(torch.bfloat16)
+    if not scale_dtypes:
+        scale_dtypes.update(act_dtypes)
+    for dev in devices:
+        warm_l2_clip_kernels(
+            device=dev,
+            dtypes=tuple(sorted(act_dtypes, key=str)),
+            scale_dtypes=tuple(sorted(scale_dtypes, key=str)),
+        )
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     register_kernel_warmup(_warm_inkling2_attention_residual)
     register_kernel_warmup(_warm_inkling2_short_conv)
+    register_kernel_warmup(_warm_inkling2_message_gate)
+    register_kernel_warmup(_warm_inkling2_l2_clip)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

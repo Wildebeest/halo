@@ -14,7 +14,7 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
-from halo.kernels.fp32_matmul import mm_fp32
+from halo.kernels.fp32_matmul import GEMM_ALIGNMENT, mm_fp32
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 # 1024 rows × 200k–262k vocab × 2 B (bf16) = 391–512 MiB peak working tile, saturating SM90/SM100 CTAs.
@@ -384,6 +384,23 @@ class _ChunkedSoftcappedLinearCE(torch.autograd.Function):
         with torch.amp.autocast(device.type, enabled=False):
             w_proj = weight if weight.dtype == proj_dtype else weight.to(proj_dtype)
             b_proj = None if bias is None else (bias if bias.dtype == proj_dtype else bias.to(proj_dtype))
+            # Split unaligned half-precision vocab projections (e.g. Inkling 2's V=200,058) into a 16-aligned main
+            # slice plus tiny tail into one reused padded buffer so cuBLASLt stays on Blackwell SM100 Tensor Cores.
+            use_aligned_split = (
+                use_triton
+                and proj_dtype in (torch.bfloat16, torch.float16)
+                and vocab_size >= 64
+                and vocab_size % GEMM_ALIGNMENT != 0
+            )
+            if use_aligned_split:
+                v_main = (vocab_size // 16) * 16
+                v_pad = ((vocab_size + 15) // 16) * 16
+                w_main = w_proj[:v_main]
+                w_tail = w_proj[v_main:]
+                raw_buf = torch.empty((min(chunk_size, n_rows), v_pad), device=device, dtype=proj_dtype)
+            else:
+                v_main = vocab_size
+                w_main = w_tail = raw_buf = None
 
             for start in range(0, n_rows, chunk_size):
                 end = min(start + chunk_size, n_rows)
@@ -391,9 +408,20 @@ class _ChunkedSoftcappedLinearCE(torch.autograd.Function):
                 h_c = hidden_2d[start:end]
                 h_c_proj = h_c if h_c.dtype == proj_dtype else h_c.to(proj_dtype)
                 t_c = targets_1d[start:end]
-                raw = F.linear(h_c_proj, w_proj, b_proj)
-                if not raw.is_contiguous():
-                    raw = raw.contiguous()
+                if use_aligned_split:
+                    assert raw_buf is not None and w_main is not None and w_tail is not None
+                    buf = raw_buf[:c_rows]
+                    if b_proj is not None:
+                        torch.addmm(b_proj[:v_main], h_c_proj, w_main.t(), out=buf[:, :v_main])
+                        torch.addmm(b_proj[v_main:], h_c_proj, w_tail.t(), out=buf[:, v_main:vocab_size])
+                    else:
+                        torch.mm(h_c_proj, w_main.t(), out=buf[:, :v_main])
+                        torch.mm(h_c_proj, w_tail.t(), out=buf[:, v_main:vocab_size])
+                    raw = buf[:, :vocab_size]
+                else:
+                    raw = F.linear(h_c_proj, w_proj, b_proj)
+                    if not raw.is_contiguous():
+                        raw = raw.contiguous()
 
                 if use_triton:
                     assert loss_buf is not None
@@ -449,18 +477,35 @@ class _ChunkedSoftcappedLinearCE(torch.autograd.Function):
 
                 if needs_any_grad:
                     assert d_raw is not None
-                    if needs_hidden:
-                        assert grad_hidden is not None
-                        if proj_dtype == input_dtype:
-                            torch.mm(d_raw, w_proj, out=grad_hidden[start:end])
-                        else:
-                            grad_hidden[start:end].copy_(torch.mm(d_raw, w_proj))
-                    if needs_weight:
-                        assert grad_weight_acc is not None
-                        mm_fp32(d_raw.t(), h_c_proj, out=grad_weight_acc)
-                    if needs_bias:
-                        assert grad_bias_acc is not None
-                        grad_bias_acc.add_(d_raw.float().sum(dim=0))
+                    if use_aligned_split:
+                        assert w_main is not None and w_tail is not None
+                        d_main = d_raw[:, :v_main]
+                        d_tail = d_raw[:, v_main:vocab_size]
+                        if needs_hidden:
+                            assert grad_hidden is not None
+                            dh_f32 = mm_fp32(d_main, w_main)
+                            mm_fp32(d_tail, w_tail, out=dh_f32)
+                            grad_hidden[start:end].copy_(dh_f32.to(proj_dtype))
+                        if needs_weight:
+                            assert grad_weight_acc is not None
+                            mm_fp32(d_main.t(), h_c_proj, out=grad_weight_acc[:v_main])
+                            mm_fp32(d_tail.t(), h_c_proj, out=grad_weight_acc[v_main:])
+                        if needs_bias:
+                            assert grad_bias_acc is not None
+                            grad_bias_acc.add_(d_raw.float().sum(dim=0))
+                    else:
+                        if needs_hidden:
+                            assert grad_hidden is not None
+                            if proj_dtype == input_dtype:
+                                torch.mm(d_raw, w_proj, out=grad_hidden[start:end])
+                            else:
+                                grad_hidden[start:end].copy_(torch.mm(d_raw, w_proj))
+                        if needs_weight:
+                            assert grad_weight_acc is not None
+                            mm_fp32(d_raw.t(), h_c_proj, out=grad_weight_acc)
+                        if needs_bias:
+                            assert grad_bias_acc is not None
+                            grad_bias_acc.add_(d_raw.float().sum(dim=0))
 
         loss = loss_sum * inv_denom
         grad_weight = grad_weight_acc.to(weight.dtype) if grad_weight_acc is not None else None
@@ -589,22 +634,27 @@ def warm_chunked_head_ce_kernel(
     """Compile the Triton variants (train + eval, with metrics) on a tiny shape at load time."""
     if device.type != "cuda" or not chunked_head_ce_enabled():
         return
-    hidden = torch.zeros((2, 8), device=device, dtype=dtype, requires_grad=True)
-    weight = torch.zeros((16, 8), device=device, dtype=dtype)
-    targets = torch.tensor([0, LABEL_IGNORE_INDEX], device=device, dtype=torch.long)
-    for grad_on in (True, False):
-        with torch.set_grad_enabled(grad_on):
-            res = chunked_softcapped_linear_ce(
-                hidden,
-                weight,
-                None,
-                targets,
-                softcap=softcap,
-                logit_scale=logit_scale,
-                softcap_in_input_dtype=softcap_in_input_dtype,
-                return_metrics=True,
-                chunk_size=2,
-            )
-            if grad_on:
-                res.loss.backward()
-                hidden.grad = None
+    with torch.cuda.device(device), torch.autocast("cuda", enabled=False), torch.inference_mode(False):
+        hidden = torch.zeros((2, 8), device=device, dtype=dtype, requires_grad=True)
+        weight = torch.zeros((74, 8), device=device, dtype=dtype)
+        # Cover both 16-byte aligned and 8-byte shifted targets (batch-1 SFT slices labels[:, 1:]).
+        targets_aligned = torch.tensor([0, LABEL_IGNORE_INDEX], device=device, dtype=torch.long)
+        targets_shifted = torch.tensor([0, 0, LABEL_IGNORE_INDEX], device=device, dtype=torch.long)[1:]
+        for targets in (targets_aligned, targets_shifted):
+            for return_metrics in (True, False):
+                for grad_on in (True, False):
+                    with torch.set_grad_enabled(grad_on):
+                        res = chunked_softcapped_linear_ce(
+                            hidden,
+                            weight,
+                            None,
+                            targets,
+                            softcap=softcap,
+                            logit_scale=logit_scale,
+                            softcap_in_input_dtype=softcap_in_input_dtype,
+                            return_metrics=return_metrics,
+                            chunk_size=2,
+                        )
+                        if grad_on:
+                            res.loss.backward()
+                            hidden.grad = None

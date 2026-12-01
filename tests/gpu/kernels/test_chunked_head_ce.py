@@ -6,6 +6,7 @@ cases, zero host-GPU sync, and peak-memory reduction at Inkling-2-Mini's 200k vo
 from __future__ import annotations
 
 import math
+import time
 
 import torch
 import torch.nn.functional as F
@@ -183,6 +184,79 @@ def check_zero_host_sync_and_peak_memory():
     )
 
 
+def check_aligned_split_unaligned_vocab():
+    """Verify aligned main+tail lm_head split on unaligned BF16 vocabs (V=74, V=136 control, and Inkling 2's 200,058)
+    with targets on both sides of the split, trainable weight & bias, ignored rows, and real B200 head timing."""
+    gen = torch.Generator(device=DEV).manual_seed(77)
+    for vocab in (74, 136, 200058):
+        n_rows = 37 if vocab < 1000 else 2048
+        hidden_dim = 64 if vocab < 1000 else 2304
+        train_wb = vocab < 1000
+        h = torch.randn(n_rows, hidden_dim, device=DEV, dtype=torch.bfloat16, generator=gen)
+        w = torch.randn(vocab, hidden_dim, device=DEV, dtype=torch.bfloat16, generator=gen) * 0.05
+        b = torch.randn(vocab, device=DEV, dtype=torch.bfloat16, generator=gen) * 0.1 if train_wb else None
+        targets = torch.randint(0, vocab, (n_rows,), device=DEV, generator=gen)
+        targets[0] = vocab - 1  # tail target
+        targets[1] = 0  # main target
+        targets[2] = LABEL_IGNORE_INDEX
+
+        h_ref = h.clone().requires_grad_(True)
+        w_ref = w.clone().requires_grad_(train_wb)
+        b_ref = b.clone().requires_grad_(train_wb) if b is not None else None
+        ref_loss, ref_corr, ref_ent, _ = _reference_ce(
+            h_ref, w_ref, b_ref, targets, softcap=30.0, softcap_in_input_dtype=False
+        )
+        ref_loss.backward()
+
+        h_got = h.clone().requires_grad_(True)
+        w_got = w.clone().requires_grad_(train_wb)
+        b_got = b.clone().requires_grad_(train_wb) if b is not None else None
+        res = chunked_softcapped_linear_ce(
+            h_got,
+            w_got,
+            b_got,
+            targets,
+            softcap=30.0,
+            softcap_in_input_dtype=False,
+            return_metrics=True,
+            chunk_size=16 if vocab < 1000 else 1024,
+        )
+        res.loss.backward()
+
+        torch.testing.assert_close(res.loss, ref_loss, rtol=2e-3, atol=2e-3)
+        assert res.correct_tokens.item() == ref_corr.item()
+        torch.testing.assert_close(res.entropy_sum, ref_ent, rtol=2e-3, atol=2e-2)
+        h_gap = (
+            (h_got.grad.float() - h_ref.grad.float()).abs().max() / h_ref.grad.float().abs().max().clamp(min=1e-6)
+        ).item()
+        assert h_gap < 2e-2, f"V={vocab} dH rel gap {h_gap:.3e}"
+        if train_wb:
+            w_gap = (
+                (w_got.grad.float() - w_ref.grad.float()).abs().max() / w_ref.grad.float().abs().max().clamp(min=1e-6)
+            ).item()
+            assert b_got is not None and b_ref is not None
+            b_gap = (
+                (b_got.grad.float() - b_ref.grad.float()).abs().max() / b_ref.grad.float().abs().max().clamp(min=1e-6)
+            ).item()
+            assert w_gap < 2e-2 and b_gap < 2e-2, f"V={vocab} dW={w_gap:.3e} dB={b_gap:.3e}"
+        if vocab == 200058:
+            for _ in range(3):
+                h_got.grad = None
+                chunked_softcapped_linear_ce(
+                    h_got, w_got, None, targets, softcap=30.0, return_metrics=True, chunk_size=1024
+                ).loss.backward()
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(10):
+                h_got.grad = None
+                chunked_softcapped_linear_ce(
+                    h_got, w_got, None, targets, softcap=30.0, return_metrics=True, chunk_size=1024
+                ).loss.backward()
+            torch.cuda.synchronize()
+            ms = (time.perf_counter() - t0) / 10 * 1e3
+            log(f"  aligned split 2048 x 200,058 fwd+bwd: {ms:.2f} ms (dH rel gap {h_gap:.2e})")
+
+
 @gpu_test_main(exact_world_size=1, prefix="chunked_head_ce", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -209,6 +283,7 @@ def run(ctx) -> dict:
     )
     record_check(checks, "edge_cases", check_edge_cases)
     record_check(checks, "zero_host_sync_and_peak_memory", check_zero_host_sync_and_peak_memory)
+    record_check(checks, "aligned_split_unaligned_vocab", check_aligned_split_unaligned_vocab)
     return {"checks": checks}
 
 

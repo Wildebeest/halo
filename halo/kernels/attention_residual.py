@@ -531,12 +531,8 @@ class _FusedAttentionResidual(torch.autograd.Function):
                     write_block = int(needs_block and k_prev > 0)
                     write_partial = int(needs_partial)
                     if write_block or write_partial:
-                        dblock_arg = (
-                            grad_block if write_block else torch.empty((1,), device=device, dtype=block_v.dtype)
-                        )
-                        dpartial_arg = (
-                            grad_partial if write_partial else torch.empty((1,), device=device, dtype=partial_v.dtype)
-                        )
+                        dblock_arg = grad_block if write_block else block_v
+                        dpartial_arg = grad_partial if write_partial else partial_v
                         _attn_res_bwd_dx_kernel[(n_tokens, k_total, triton.cdiv(hidden_size, _BLOCK_H))](
                             block_arg,
                             partial_v,

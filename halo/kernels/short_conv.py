@@ -607,21 +607,25 @@ def _prepare_isolation(
     batch: int,
     seq_len: int,
     device: torch.device,
-) -> tuple[int, torch.Tensor]:
+    placeholder: torch.Tensor,
+) -> tuple[int, torch.Tensor, int, int]:
     # Preserve full 64-bit integer width so large IDs/positions (>= 2^31) never wrap when compared.
     if document_positions is not None:
         iso = document_positions.to(device=device, dtype=torch.int64).expand(batch, seq_len).contiguous()
-        return _ISO_POSITIONS, iso
+        return _ISO_POSITIONS, iso, iso.stride(0), iso.stride(1)
     if seq_idx is not None:
         iso = seq_idx.to(device=device, dtype=torch.int64).contiguous()
-        return _ISO_SEQ_IDX, iso
-    return _ISO_NONE, torch.empty((1, 1), device=device, dtype=torch.int64)
+        return _ISO_SEQ_IDX, iso, iso.stride(0), iso.stride(1)
+    return _ISO_NONE, placeholder, 0, 0
 
 
-def _prepare_mask(conv_mask: torch.Tensor | None, device: torch.device) -> tuple[bool, torch.Tensor]:
+def _prepare_mask(
+    conv_mask: torch.Tensor | None, device: torch.device, placeholder: torch.Tensor
+) -> tuple[bool, torch.Tensor, int, int]:
     if conv_mask is None:
-        return False, torch.empty((1, 1), device=device, dtype=torch.float32)
-    return True, conv_mask.resolve_neg().to(device=device, dtype=torch.float32).contiguous()
+        return False, placeholder, 0, 0
+    mask_t = conv_mask.resolve_neg().to(device=device, dtype=torch.float32).contiguous()
+    return True, mask_t, mask_t.stride(0), mask_t.stride(1)
 
 
 def _is_plain_tensor(tensor: torch.Tensor) -> bool:
@@ -754,11 +758,13 @@ class _FusedShortConvFn(torch.autograd.Function):
             dyn = dynamic_weights.resolve_neg().contiguous()
             stride_db, stride_dt, stride_dh, stride_dk = dyn.stride()
         else:
-            dyn = torch.empty((1, 1, 1, 1), device=device, dtype=x.dtype)
+            dyn = x
             stride_db = stride_dt = stride_dh = stride_dk = 0
 
-        has_mask, mask_t = _prepare_mask(conv_mask, device)
-        iso_mode, iso_t = _prepare_isolation(document_positions, seq_idx, batch, seq_len, device)
+        has_mask, mask_t, stride_mb, stride_mt = _prepare_mask(conv_mask, device, x)
+        iso_mode, iso_t, stride_ib, stride_it = _prepare_isolation(
+            document_positions, seq_idx, batch, seq_len, device, x
+        )
         if will_save_for_backward:
             if has_mask and mask_t.is_inference():
                 mask_t = mask_t.clone()
@@ -792,10 +798,10 @@ class _FusedShortConvFn(torch.autograd.Function):
                 stride_dt,
                 stride_dh,
                 stride_dk,
-                mask_t.stride(0),
-                mask_t.stride(1),
-                iso_t.stride(0),
-                iso_t.stride(1),
+                stride_mb,
+                stride_mt,
+                stride_ib,
+                stride_it,
                 y.stride(0),
                 y.stride(1),
                 y.stride(2),
@@ -864,9 +870,17 @@ class _FusedShortConvFn(torch.autograd.Function):
 
         dy = grad_output.resolve_neg().contiguous()
         if mask_t is None:
-            mask_t = torch.empty((1, 1), device=device, dtype=torch.float32)
+            mask_arg = dy
+            stride_mb = stride_mt = 0
+        else:
+            mask_arg = mask_t
+            stride_mb, stride_mt = mask_t.stride(0), mask_t.stride(1)
         if iso_t is None:
-            iso_t = torch.empty((1, 1), device=device, dtype=torch.int64)
+            iso_arg = dy
+            stride_ib = stride_it = 0
+        else:
+            iso_arg = iso_t
+            stride_ib, stride_it = iso_t.stride(0), iso_t.stride(1)
 
         block_t = 16
         block_c = 64
@@ -888,15 +902,15 @@ class _FusedShortConvFn(torch.autograd.Function):
                     stride_db, stride_dt, stride_dh, stride_dk = dyn.stride()
                     dyn_arg = dyn
                 else:
-                    dyn_arg = torch.empty((1, 1, 1, 1), device=device, dtype=x_dtype)
+                    dyn_arg = dy
                     stride_db = stride_dt = stride_dh = stride_dk = 0
 
                 _short_conv_bwd_dx_kernel[(batch * num_t_blocks, num_c_blocks)](
                     dy,
                     w,
                     dyn_arg,
-                    mask_t,
-                    iso_t,
+                    mask_arg,
+                    iso_arg,
                     dx,
                     batch,
                     seq_len,
@@ -911,10 +925,10 @@ class _FusedShortConvFn(torch.autograd.Function):
                     stride_dt,
                     stride_dh,
                     stride_dk,
-                    mask_t.stride(0),
-                    mask_t.stride(1),
-                    iso_t.stride(0),
-                    iso_t.stride(1),
+                    stride_mb,
+                    stride_mt,
+                    stride_ib,
+                    stride_it,
                     dx.stride(0),
                     dx.stride(1),
                     dx.stride(2),
@@ -935,8 +949,8 @@ class _FusedShortConvFn(torch.autograd.Function):
                 _short_conv_bwd_ddyn_kernel[(batch * num_t_blocks, num_heads)](
                     dy,
                     x,
-                    mask_t,
-                    iso_t,
+                    mask_arg,
+                    iso_arg,
                     ddyn,
                     batch,
                     seq_len,
@@ -947,10 +961,10 @@ class _FusedShortConvFn(torch.autograd.Function):
                     x.stride(0),
                     x.stride(1),
                     x.stride(2),
-                    mask_t.stride(0),
-                    mask_t.stride(1),
-                    iso_t.stride(0),
-                    iso_t.stride(1),
+                    stride_mb,
+                    stride_mt,
+                    stride_ib,
+                    stride_it,
                     ddyn.stride(0),
                     ddyn.stride(1),
                     ddyn.stride(2),
@@ -971,8 +985,8 @@ class _FusedShortConvFn(torch.autograd.Function):
                 _short_conv_bwd_dw_kernel[(num_chunks, num_c_blocks, kernel_size)](
                     dy,
                     x,
-                    mask_t,
-                    iso_t,
+                    mask_arg,
+                    iso_arg,
                     partial_dw,
                     batch,
                     seq_len,
@@ -987,10 +1001,10 @@ class _FusedShortConvFn(torch.autograd.Function):
                     x.stride(0),
                     x.stride(1),
                     x.stride(2),
-                    mask_t.stride(0),
-                    mask_t.stride(1),
-                    iso_t.stride(0),
-                    iso_t.stride(1),
+                    stride_mb,
+                    stride_mt,
+                    stride_ib,
+                    stride_it,
                     partial_dw.stride(0),
                     partial_dw.stride(1),
                     partial_dw.stride(2),
@@ -1007,6 +1021,22 @@ class _FusedShortConvFn(torch.autograd.Function):
         return dx, dw, ddyn, None, None, None, None, None
 
 
+def _can_launch_dynamic_weights(dynamic_weights: torch.Tensor, hidden_states: torch.Tensor, kernel_size: int) -> bool:
+    batch, seq_len, hidden_size = hidden_states.shape
+    if (
+        not _is_plain_tensor(dynamic_weights)
+        or dynamic_weights.device != hidden_states.device
+        or dynamic_weights.dtype not in _SUPPORTED_DTYPES
+        or dynamic_weights.dim() != 4
+        or dynamic_weights.shape[0] != batch
+        or dynamic_weights.shape[1] != seq_len
+        or dynamic_weights.shape[3] != kernel_size
+    ):
+        return False
+    num_heads = dynamic_weights.shape[2]
+    return 1 <= num_heads <= _MAX_GRID_DIM_YZ and hidden_size % num_heads == 0
+
+
 def fused_static_short_conv(
     hidden_states: torch.Tensor,
     weight_hk: torch.Tensor,
@@ -1014,12 +1044,13 @@ def fused_static_short_conv(
     conv_mask: torch.Tensor | None = None,
     document_positions: torch.Tensor | None = None,
     seq_idx: torch.Tensor | None = None,
+    _validated: bool = False,
 ) -> torch.Tensor:
     """Fused ``Inkling2[Loop]ShortConvolution``: ``(conv1d(mask(x), w) + x) / sqrt(K + 1)`` where ``weight_hk`` has
     shape ``[H, K]`` with ``weight_hk[:, K - 1 - lag]`` weighting token ``t - lag``."""
     kernel_size = weight_hk.shape[1]
     inv_scale = 1.0 / math.sqrt(kernel_size + 1)
-    if _can_launch_triton_short_conv(
+    if _validated or _can_launch_triton_short_conv(
         hidden_states,
         weight_hk,
         None,
@@ -1051,14 +1082,20 @@ def fused_dynamic_short_conv(
     conv_mask: torch.Tensor | None = None,
     document_positions: torch.Tensor | None = None,
     seq_idx: torch.Tensor | None = None,
+    _base_validated: bool = False,
 ) -> torch.Tensor:
     """Fused ``Inkling2[Loop]DynamicShortConvolution``: ``(dyn_conv(mask(x), static + dyn) + x) / sqrt(2*K + 1)``
     where ``static_weight_kh`` is ``[K, H]`` and ``dynamic_weights`` is ``[B, S, num_heads, K]`` (index 0 = lag 0)."""
     kernel_size = static_weight_kh.shape[0]
     inv_scale = 1.0 / math.sqrt(2 * kernel_size + 1)
-    if _can_launch_triton_short_conv(
-        hidden_states, static_weight_kh, dynamic_weights, conv_mask, document_positions, seq_idx, kernel_size
-    ):
+    can_launch = (
+        _can_launch_dynamic_weights(dynamic_weights, hidden_states, kernel_size)
+        if _base_validated
+        else _can_launch_triton_short_conv(
+            hidden_states, static_weight_kh, dynamic_weights, conv_mask, document_positions, seq_idx, kernel_size
+        )
+    )
+    if can_launch:
         return _FusedShortConvFn.apply(
             hidden_states, static_weight_kh, dynamic_weights, conv_mask, document_positions, seq_idx, False, inv_scale
         )
