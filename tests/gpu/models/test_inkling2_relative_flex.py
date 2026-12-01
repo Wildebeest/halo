@@ -6,7 +6,9 @@ the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 to
 one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager; and
 at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's."""
 
+import os
 import time
+from unittest import mock
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
@@ -15,6 +17,7 @@ from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
     register_inkling2_relative_flex,
+    warm_inkling2_relative_flex_kernels,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
@@ -54,7 +57,11 @@ def _forward_backward(model, input_ids, **kwargs):
 
 def _max_gap(a: dict, b: dict) -> tuple[str, float]:
     assert a.keys() == b.keys(), sorted(a.keys() ^ b.keys())
-    gaps = {name: ((a[name] - b[name]).abs().max() / b[name].abs().max().clamp(min=1e-6)).item() for name in a}
+    gaps = {}
+    for name in a:
+        assert torch.isfinite(a[name]).all(), f"{name} contains non-finite values"
+        assert torch.isfinite(b[name]).all(), f"reference {name} contains non-finite values"
+        gaps[name] = ((a[name] - b[name]).abs().max() / b[name].abs().max().clamp(min=1e-6)).item()
     worst = max(gaps, key=gaps.get)
     return worst, gaps[worst]
 
@@ -229,6 +236,127 @@ def check_bf16_against_fp64() -> None:
     )
 
 
+def check_batched_parity_and_speed() -> None:
+    """Eight rows of 1,024 tokens at Inkling-2-Small's head shape (including a fully masked row, left padding, and
+    right padding): batched FlexAttention matches row-by-row outputs and finite gradients and runs faster."""
+    batch, heads, kv_heads, head_dim, extent, length = 8, 48, 8, 128, 1024, 1024
+    generator = torch.Generator(device=DEV).manual_seed(5)
+
+    def tensor(*shape):
+        return torch.randn(*shape, device=DEV, dtype=torch.bfloat16, generator=generator)
+
+    base = {
+        "query": tensor(batch, heads, length, head_dim),
+        "key": tensor(batch, kv_heads, length, head_dim),
+        "value": tensor(batch, kv_heads, length, head_dim),
+        "relative": tensor(batch, length, heads, extent).transpose(1, 2),
+        "sinks": tensor(batch, heads, length, 1),
+    }
+    mask = torch.ones(batch, length, device=DEV, dtype=torch.long)
+    mask[0, :] = 0  # fully masked row
+    mask[1, :37] = 0
+    mask[3, -150:] = 0
+    position_ids = torch.arange(length, device=DEV).unsqueeze(0)
+    layer = _Layer()
+
+    def run_once(batched_flag: str):
+        inputs = {k: v.detach().clone().requires_grad_() for k, v in base.items()}
+        with mock.patch.dict(os.environ, {"HALO_INKLING2_BATCHED_FLEX": batched_flag}):
+            out, _ = inkling2_relative_flex_attention(
+                layer,
+                inputs["query"],
+                inputs["key"],
+                inputs["value"],
+                mask,
+                scaling=head_dim**-0.5,
+                position_bias=inputs["relative"],
+                sinks=inputs["sinks"],
+                position_ids=position_ids,
+            )
+            (out.float().square().mean(-1) * mask.to(torch.float32).unsqueeze(-1)).sum().backward()
+        return out.detach(), {k: v.grad.detach() for k, v in inputs.items()}
+
+    batched_out, batched_grads = run_once("1")
+    row_out, row_grads = run_once("0")
+    assert torch.isfinite(batched_out).all(), "batched output contains non-finite values"
+    assert torch.isfinite(row_out).all(), "row-by-row output contains non-finite values"
+    real = mask.bool()
+    out_gap = ((batched_out - row_out)[real].abs().max() / row_out[real].abs().max()).item()
+    worst_name, grad_gap = _max_gap(batched_grads, row_grads)
+    log(f"  8x1024 batched vs row-by-row: out gap {out_gap:.2e}, worst grad gap {grad_gap:.2e} ({worst_name})")
+    assert out_gap < 2e-2, f"batched output differs from row-by-row by {out_gap:.2e}"
+    assert grad_gap < 2e-2, f"batched {worst_name} grad differs from row-by-row by {grad_gap:.2e}"
+
+    q, k, v = (base[n].detach().requires_grad_() for n in ("query", "key", "value"))
+    rel = base["relative"].detach().requires_grad_()
+    sinks = base["sinks"].detach().requires_grad_()
+
+    def bench(flag: str):
+        with mock.patch.dict(os.environ, {"HALO_INKLING2_BATCHED_FLEX": flag}):
+
+            def step():
+                q.grad = k.grad = v.grad = rel.grad = sinks.grad = None
+                out, _ = inkling2_relative_flex_attention(
+                    layer,
+                    q,
+                    k,
+                    v,
+                    mask,
+                    scaling=head_dim**-0.5,
+                    position_bias=rel,
+                    sinks=sinks,
+                    position_ids=position_ids,
+                )
+                out.float().square().mean().backward()
+
+            res = _time_and_peak(step)
+        q.grad = k.grad = v.grad = rel.grad = sinks.grad = None
+        return res
+
+    t_row, mem_row = bench("0")
+    t_batched, mem_batched = bench("1")
+    log(
+        f"  8x1024 fwd+bwd: row-by-row {t_row:.1f} ms / {mem_row:.2f} GiB, "
+        f"batched {t_batched:.1f} ms / {mem_batched:.2f} GiB ({t_row / t_batched:.2f}x)"
+    )
+    assert t_batched < t_row, f"batched ({t_batched:.1f} ms) is not faster than row-by-row ({t_row:.1f} ms)"
+
+
+def check_batched_zero_recompile() -> None:
+    """After ``warm_inkling2_relative_flex_kernels`` on CUDA, Inductor executes B=1 packed, B=3/4 padded, and short
+    rows in both train and eval modes with zero recompiles under ``error_on_recompile=True``."""
+    torch._dynamo.reset()
+    model = _model("inkling2_loop_text").to(torch.bfloat16).train()
+    _use(model, INKLING2_RELATIVE_FLEX)
+    warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16, device=torch.device(DEV))
+    generator = torch.Generator(device=DEV).manual_seed(6)
+
+    def ids(*shape):
+        return torch.randint(3, model.config.vocab_size, shape, device=DEV, generator=generator)
+
+    b3_mask = torch.ones(3, 200, device=DEV, dtype=torch.long)
+    b3_mask[1, :9] = 0
+    b4_mask = torch.ones(4, 256, device=DEV, dtype=torch.long)
+    b4_mask[2, -13:] = 0
+    rows = (
+        {
+            "input_ids": ids(1, 301),
+            "position_ids": torch.cat([torch.arange(n, device=DEV) for n in (150, 111, 40)]).unsqueeze(0),
+        },
+        {"input_ids": ids(3, 200), "attention_mask": b3_mask},
+        {"input_ids": ids(4, 256), "attention_mask": b4_mask},
+        {"input_ids": ids(1, 77)},
+    )
+    with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
+        for row in rows:
+            for train in (True, False):
+                model.zero_grad(set_to_none=True)
+                with torch.set_grad_enabled(train):
+                    logits = model(**row, use_cache=False).logits
+                if train:
+                    logits.float().square().mean().backward()
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -243,6 +371,8 @@ def run(ctx) -> dict:
     )
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
+    record_check(checks, "batched_parity_and_speed", check_batched_parity_and_speed)
+    record_check(checks, "batched_zero_recompile", check_batched_zero_recompile)
     return {"checks": checks}
 
 
