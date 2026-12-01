@@ -10,6 +10,10 @@ from typing import NamedTuple
 from unittest.mock import patch
 
 import torch
+from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
+from transformers.models.inkling2.modeling_inkling2 import Inkling2SoftcappedSwiGLU
+from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopSoftcappedSwiGLU
 
 from halo.kernels import fused_glu
 from halo.kernels.fused_glu import (
@@ -19,6 +23,7 @@ from halo.kernels.fused_glu import (
     gptoss_glu_eager,
     silu_mul_eager,
     silu_then_clamp_mul_eager,
+    softcapped_silu_mul_eager,
 )
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
@@ -61,8 +66,85 @@ def test_standard_glu_matches_eager(combine, eager_fn, dtype, tol):
 PACKED_DTYPE_TOLS = ((torch.float32, 1e-5), (torch.bfloat16, 2e-2))
 PACKED_WIDTHS = (704, 2112, 5)
 # Bound 2.0 against inputs of scale 3 fires both clamps on every row.
-PACKED_CLAMPED = (GluCombine.clamped_silu(2.0), GluCombine.clamped_silu(2.0, clamp_activated=True))
+PACKED_CLAMPED = (
+    GluCombine.clamped_silu(2.0),
+    GluCombine.clamped_silu(2.0, clamp_activated=True),
+    GluCombine.softcapped_silu(4.0, 25.0),
+)
 PACKED_CLAMPED_WIDTHS = (1536, 5)
+
+
+def test_softcapped_glu_matches_eager(dtype, tol):
+    combine = GluCombine.softcapped_silu(4.0, 25.0)
+    # Direct comparison against both pinned upstream modules with an independent incoming gradient.
+    for cfg_cls, mod_cls in (
+        (Inkling2TextConfig, Inkling2SoftcappedSwiGLU),
+        (Inkling2LoopTextConfig, Inkling2LoopSoftcappedSwiGLU),
+    ):
+        upstream = mod_cls(cfg_cls(mlp_gate_softcap=4.0, mlp_up_softcap=25.0)).cuda()
+        special = torch.tensor([-64.0, -8.0, -4.0, -1e-4, 0.0, 1e-4, 4.0, 8.0, 64.0], device="cuda", dtype=dtype)
+        gate_base = torch.cat([special.repeat(4), torch.randn(256, device="cuda", dtype=dtype) * 5]).view(4, -1)
+        up_base = torch.cat([special.repeat_interleave(4), torch.randn(256, device="cuda", dtype=dtype) * 5]).view(
+            4, -1
+        )
+        dout = torch.randn_like(gate_base)
+
+        ug, uu = gate_base.clone().requires_grad_(True), up_base.clone().requires_grad_(True)
+        uout = upstream(ug, uu)
+        uout.backward(dout)
+
+        sg, su = gate_base.clone().requires_grad_(True), up_base.clone().requires_grad_(True)
+        sout = combine(sg, su)
+        sout.backward(dout)
+        gu = torch.cat([gate_base, up_base], dim=-1).clone().requires_grad_(True)
+        pout = combine.packed(gu)
+        pout.backward(dout)
+
+        atol = 1e-5 if dtype == torch.float32 else 2e-2
+        rtol = 1e-5 if dtype == torch.float32 else 2e-2
+        for out, dg, du in ((sout, sg.grad, su.grad), (pout, *gu.grad.chunk(2, dim=-1))):
+            torch.testing.assert_close(out, uout, rtol=rtol, atol=atol)
+            torch.testing.assert_close(dg, ug.grad, rtol=rtol, atol=atol)
+            torch.testing.assert_close(du, uu.grad, rtol=rtol, atol=atol)
+
+    # bf16 rounding midpoint parity against upstream CUDA autograd.
+    if dtype == torch.bfloat16:
+        mid_mod = Inkling2LoopSoftcappedSwiGLU(Inkling2LoopTextConfig(mlp_gate_softcap=1.5, mlp_up_softcap=7.0)).cuda()
+        mid_combine = GluCombine.softcapped_silu(1.5, 7.0)
+        mg, mu = (
+            torch.tensor([[128.0]], device="cuda", dtype=dtype, requires_grad=True),
+            torch.tensor([[0.0]], device="cuda", dtype=dtype, requires_grad=True),
+        )
+        md = torch.tensor([[1.0234375]], device="cuda", dtype=dtype)
+        mo = mid_mod(mg, mu)
+        mo.backward(md)
+        fg, fu = mg.detach().clone().requires_grad_(True), mu.detach().clone().requires_grad_(True)
+        fo = mid_combine(fg, fu)
+        fo.backward(md)
+        assert torch.equal(fo, mo)
+        assert torch.equal(fg.grad, mg.grad)
+        assert torch.equal(fu.grad, mu.grad)
+
+    # Empty-row and zero-width edge cases through both CUDA entry points and backward.
+    for shape in ((0, DIM), (3, 0), (0, 0)):
+        eg = torch.empty(shape, device="cuda", dtype=dtype, requires_grad=True)
+        eu = torch.empty(shape, device="cuda", dtype=dtype, requires_grad=True)
+        eo = combine(eg, eu)
+        assert eo.shape == shape
+        eo.sum().backward()
+        assert eg.grad.shape == shape and eu.grad.shape == shape
+
+        ep = torch.empty((*shape[:-1], 2 * shape[-1]), device="cuda", dtype=dtype, requires_grad=True)
+        epo = combine.packed(ep)
+        assert epo.shape == shape
+        epo.sum().backward()
+        assert ep.grad.shape == (*shape[:-1], 2 * shape[-1])
+
+    eager = lambda g, u: softcapped_silu_mul_eager(g, u, 4.0, 25.0)  # noqa: E731
+    for n in (1, 333, 4096):
+        _check_standard(combine, eager, n, dtype, tol)
+    for width in (2304, 5):
+        test_fused_gate_up_layouts_match_eager(combine, eager, dtype, tol, width)
 
 
 def test_fused_gate_up_layouts_match_eager(combine, eager_fn, dtype, tol, width):
@@ -236,6 +318,7 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         GluCombine.clamped_silu(LIMIT): clamped_silu_mul_eager(gate, up, LIMIT),
         GluCombine.clamped_silu(LIMIT, clamp_activated=True): silu_then_clamp_mul_eager(gate, up, LIMIT),
         GluCombine.gptoss(ALPHA, LIMIT): gptoss_glu_eager(gate, up, ALPHA, LIMIT),
+        GluCombine.softcapped_silu(4.0, 25.0): softcapped_silu_mul_eager(gate, up, 4.0, 25.0),
     }
     assert {combine.name for combine in eager_forms} == {
         "silu",
@@ -243,6 +326,7 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         "clamped_silu",
         "silu_then_clamp",
         "gptoss",
+        "softcapped_silu",
     }
 
     def no_kernel(*_args):
@@ -278,9 +362,29 @@ def test_one_compile_serves_every_row_count():
         kernel.device_caches.clear()
     run(16)
     warm = [_compiled_binaries(kernel) for kernel in kernels]
+    assert all(count > 0 for count in warm)
     for rows in (1, 17, 33, 48, 1025):
         run(rows)
     assert [_compiled_binaries(kernel) for kernel in kernels] == warm, "a row count compiled a new binary"
+
+    # Softcapped variant also shares one binary across row counts and independent runtime cap pairs.
+    def run_softcap(rows: int, gate_cap: float, up_cap: float) -> torch.Tensor:
+        gu = torch.randn(rows, 2 * width, device="cuda", dtype=torch.bfloat16, requires_grad=True) * 3
+        out = GluCombine.softcapped_silu(gate_cap, up_cap).packed(gu)
+        out.sum().backward()
+        return out.detach()
+
+    run_softcap(16, 4.0, 25.0)
+    warm_sc = [_compiled_binaries(kernel) for kernel in kernels]
+    assert all(count > 0 for count in warm_sc)
+    base_in = torch.randn(33, 2 * width, device="cuda", dtype=torch.bfloat16) * 5
+    o1 = GluCombine.softcapped_silu(4.0, 25.0).packed(base_in)
+    o2 = GluCombine.softcapped_silu(1.0, 25.0).packed(base_in)
+    o3 = GluCombine.softcapped_silu(4.0, 2.0).packed(base_in)
+    for rows, gc, uc in ((1, 4.0, 25.0), (17, 2.0, 10.0), (48, 0.5, 0.3), (1025, 4.0, 25.0)):
+        run_softcap(rows, gc, uc)
+    assert [_compiled_binaries(kernel) for kernel in kernels] == warm_sc, "softcapped row/cap compiled a new binary"
+    assert not torch.equal(o1, o2) and not torch.equal(o1, o3)
 
 
 def test_large_numel_int64_offset():
@@ -317,6 +421,12 @@ def run(ctx) -> dict:
                     lambda: test_packed_clamped_glu_is_bit_identical_to_the_separate_halves(combine, dtype, width),
                 )
     record_check(checks, "packed_glu_keeps_leading_dims", test_packed_glu_keeps_leading_dims)
+    for dtype, tol in STANDARD_DTYPE_TOLS:
+        record_check(
+            checks,
+            f"softcapped_glu_matches_eager[{dtype}]",
+            lambda dtype=dtype, tol=tol: test_softcapped_glu_matches_eager(dtype, tol),
+        )
     record_check(checks, "gptoss_fp32_matches_eager", test_gptoss_fp32_matches_eager)
     record_check(checks, "gptoss_bf16_matches_eager", test_gptoss_bf16_matches_eager)
     for variant in _SILU_VARIANTS:

@@ -157,7 +157,10 @@ class EPExpertComputeMixin:
         barrier. The grouped path warms at every ``ep_size``: its GEMM tile and ``index_select`` kernel follow the
         receive, and a rank first needing one later still holds up the expert-TP reduce or FSDP's next collective."""
         grouped, dispatched = self._use_grouped_mm, self.ep_size > 1
-        if self._expert_kernels_warmed or not (grouped or dispatched):
+        needs_activation_warmup = dispatched or (
+            self.expert_tp_size > 1 and not grouped and self._fused_glu_mul is not None
+        )
+        if self._expert_kernels_warmed or not (grouped or needs_activation_warmup):
             return
         self._expert_kernels_warmed = True
         width = 2 * self._expert_intermediate_width()
@@ -172,10 +175,10 @@ class EPExpertComputeMixin:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
-                if dispatched:
+                if needs_activation_warmup:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
-            if dispatched:
+            if needs_activation_warmup:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
 

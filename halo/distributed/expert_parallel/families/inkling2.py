@@ -3,16 +3,71 @@ and Inkling-2-Mini, whose MoE block is a copy of Inkling 2's."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.inkling2.modeling_inkling2 import Inkling2Softcap, Inkling2SoftcappedSwiGLU
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopSoftcap, Inkling2LoopSoftcappedSwiGLU
 
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
+
+# Stock activation -> stock softcap child class; only unmodified instances of these pairs take the fused kernel.
+_STOCK_SOFTCAPPED_PAIRS = (
+    (Inkling2SoftcappedSwiGLU, Inkling2Softcap),
+    (Inkling2LoopSoftcappedSwiGLU, Inkling2LoopSoftcap),
+)
+
+
+def _is_unmodified_module(module: nn.Module, expected_cls: type[nn.Module]) -> bool:
+    return (
+        type(module) is expected_cls
+        and "forward" not in module.__dict__
+        and not module._parameters
+        and not module._buffers
+        and not module._forward_hooks
+        and not module._forward_pre_hooks
+        and not module._backward_hooks
+        and not module._backward_pre_hooks
+    )
+
+
+def _resolve_inkling2_glu(act_fn: nn.Module):
+    """Latch ``GluCombine.softcapped_silu`` strictly for unmodified stock Inkling 2 softcapped-SwiGLU modules when
+    fused GLU is enabled; custom modules and ``HALO_FUSED_GLU=0`` keep ``act_fn.forward`` directly."""
+    if not fused_glu_enabled():
+        return act_fn.forward
+    for act_cls, cap_cls in _STOCK_SOFTCAPPED_PAIRS:
+        if not _is_unmodified_module(act_fn, act_cls):
+            continue
+        gate_mod, up_mod = getattr(act_fn, "gate_softcap", None), getattr(act_fn, "up_softcap", None)
+        if not (
+            isinstance(gate_mod, nn.Module)
+            and isinstance(up_mod, nn.Module)
+            and _is_unmodified_module(gate_mod, cap_cls)
+            and _is_unmodified_module(up_mod, cap_cls)
+        ):
+            return act_fn.forward
+        gate_cap, up_cap = getattr(gate_mod, "softcap", None), getattr(up_mod, "softcap", None)
+        if (
+            isinstance(gate_cap, int | float)
+            and not isinstance(gate_cap, bool)
+            and isinstance(up_cap, int | float)
+            and not isinstance(up_cap, bool)
+            and math.isfinite(gate_cap)
+            and gate_cap > 0
+            and math.isfinite(up_cap)
+            and up_cap > 0
+        ):
+            return GluCombine.softcapped_silu(float(gate_cap), float(up_cap))
+    return act_fn.forward
+
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's per-expert global scale.
 _FROZEN_PARTS = ("_frozen_data", "_frozen_scales", "_frozen_global")
@@ -38,10 +93,10 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
             return F.linear(self._router_input(flat).float(), self.gate.weight.float())
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
-        """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. The latch takes the bound ``forward``: assigning
-        the module would register it as a submodule and leave the class-level ``None`` latch in place."""
+        """Latch the fused packed softcapped-SwiGLU kernel for unmodified stock Inkling 2 activations, else fall back
+        to the module's bound ``forward``."""
         self.act_fn = experts.act_fn
-        self._fused_glu_mul = experts.act_fn.forward
+        self._fused_glu_mul = _resolve_inkling2_glu(experts.act_fn)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         slots = self.FAMILY.frozen_expert_slots
