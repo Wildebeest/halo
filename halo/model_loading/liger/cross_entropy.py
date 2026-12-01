@@ -3,7 +3,10 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 
 from __future__ import annotations
 
+import dataclasses
 import functools
+import inspect
+import sys
 from collections.abc import Callable
 
 import torch
@@ -15,10 +18,16 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.kernels.chunked_head_ce import (
+    chunked_head_ce_enabled,
+    chunked_softcapped_linear_ce,
+    warm_chunked_head_ce_kernel,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
@@ -316,3 +325,288 @@ def head_token_ce_sum(model: nn.Module, *, fused: bool) -> Callable[..., torch.T
         return chunked_token_sum(functools.partial(chunk_ce, frozen_head), hidden, targets, chunk_rows)
 
     return score
+
+
+COMPOSITE_CE_MARKER = "_halo_composite_ce_forward"
+_COMPOSITE_CE_IN_DTYPE_ATTR = "_halo_composite_ce_softcap_in_input_dtype"
+_LOSS_ONLY_KWARGS = frozenset(
+    {
+        "labels",
+        "shift_labels",
+        "num_items_in_batch",
+        "ignore_index",
+        "skip_logits",
+        "return_token_accuracy",
+        "use_token_scaling",
+    }
+)
+_UNSUPPORTED_LOSS_KWARGS = frozenset({"label_smoothing", "z_loss"})
+_STOCK_SOFTCAP_NAMES = frozenset({"Inkling2Softcap", "Inkling2LoopSoftcap"})
+
+
+def _module_has_hooks(module: nn.Module) -> bool:
+    nn_mod = torch.nn.modules.module
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+        or nn_mod._global_forward_hooks
+        or nn_mod._global_forward_pre_hooks
+        or nn_mod._global_backward_hooks
+        or nn_mod._global_backward_pre_hooks
+    )
+
+
+def _is_stock_softcap(softcap_mod: nn.Module, expected_softcap: float | None) -> bool:
+    cls = type(softcap_mod)
+    return (
+        cls.__name__ in _STOCK_SOFTCAP_NAMES
+        and cls.__module__.startswith("transformers.models.inkling2")
+        and "forward" not in softcap_mod.__dict__
+        and not softcap_mod._parameters
+        and not softcap_mod._buffers
+        and not _module_has_hooks(softcap_mod)
+        and getattr(softcap_mod, "softcap", None) == expected_softcap
+    )
+
+
+def _head_is_chunkable(model: nn.Module, transform: HeadTransform) -> bool:
+    """True only when ``lm_head``, optional ``logit_softcap``, and ``loss_function`` are unmodified stock objects
+    carrying plain dense tensors (no PEFT tuner, DTensor shard, quantized subclass, custom loss, or hooks)."""
+    head = getattr(model, "lm_head", None)
+    if (
+        type(head) is not nn.Linear
+        or "forward" in head.__dict__
+        or type(head).forward is not nn.Linear.forward
+        or _module_has_hooks(head)
+        or type(head.weight) is not nn.Parameter
+        or type(head.weight.data) is not torch.Tensor
+    ):
+        return False
+    if head.bias is not None and (type(head.bias) is not nn.Parameter or type(head.bias.data) is not torch.Tensor):
+        return False
+    softcap_mod = getattr(model, "logit_softcap", None)
+    if softcap_mod is not None and not _is_stock_softcap(softcap_mod, transform.softcap):
+        return False
+    return getattr(model, "loss_function", None) is loss_utils.ForCausalLMLoss
+
+
+@functools.lru_cache(maxsize=16)
+def _composite_output_with_metrics(output_cls: type) -> type:
+    """Subclass ``output_cls`` with declared ``token_accuracy`` and ``halo_loss_metrics`` fields so HF/Accelerate
+    mapping reconstructions (e.g. native fp16 output conversion) preserve both metrics."""
+    existing = {f.name for f in dataclasses.fields(output_cls)}
+    extra_fields = []
+    if "token_accuracy" not in existing:
+        extra_fields.append(("token_accuracy", torch.Tensor | None, dataclasses.field(default=None)))
+    if "halo_loss_metrics" not in existing:
+        extra_fields.append(
+            (
+                "halo_loss_metrics",
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+                dataclasses.field(default=None),
+            )
+        )
+    if not extra_fields:
+        return output_cls
+    return dataclasses.make_dataclass(
+        f"_HaloChunkedCE{output_cls.__name__}",
+        extra_fields,
+        bases=(output_cls,),
+        namespace={"__module__": output_cls.__module__},
+    )
+
+
+def _resolve_composite_output_class(model_cls: type) -> type:
+    module = sys.modules[model_cls.__module__]
+    out_name = model_cls.__name__.replace("ForConditionalGeneration", "CausalLMOutputWithPast")
+    out_cls = getattr(module, out_name, None)
+    if out_cls is None or not dataclasses.is_dataclass(out_cls):
+        raise AttributeError(
+            f"{model_cls.__name__} declares composite_lm chunked CE, but {model_cls.__module__} has no dataclass "
+            f"{out_name!r}."
+        )
+    return _composite_output_with_metrics(out_cls)
+
+
+def _warm_composite_chunked_head_ce(model: nn.Module) -> None:
+    """Load-time warm-up registered in :mod:`halo.models.kernel_warmups` so no rank JIT-compiles mid-run."""
+    if not chunked_head_ce_enabled() or not torch.cuda.is_available():
+        return
+    base = base_transformers_model(model)
+    fwd = getattr(base, "forward", None)
+    if not getattr(fwd, COMPOSITE_CE_MARKER, False):
+        return
+    head = getattr(base, "lm_head", None)
+    weight = getattr(head, "weight", None)
+    if not isinstance(weight, torch.Tensor) or not weight.is_cuda:
+        return
+    transform = resolve_head_transform_spec(type(base)).transform(base.config)
+    warm_chunked_head_ce_kernel(
+        device=weight.device,
+        dtype=weight.dtype,
+        softcap=transform.softcap,
+        logit_scale=transform.logit_scale,
+        softcap_in_input_dtype=bool(getattr(fwd, _COMPOSITE_CE_IN_DTYPE_ATTR, False)),
+    )
+
+
+def build_composite_ce_forward(
+    model_cls: type, orig_forward: Callable, *, softcap_in_input_dtype: bool = False
+) -> Callable:
+    """Wrap a composite ``*ForConditionalGeneration.forward`` so labeled ``skip_logits=True`` SFT calls compute loss,
+    accuracy and entropy through :func:`chunked_softcapped_linear_ce` without materializing ``[B, S, V]`` logits.
+    Every other call (generation, logits-reading eval, PEFT-adapted head, custom loss, hooks) runs ``orig_forward``."""
+    register_kernel_warmup(_warm_composite_chunked_head_ce)
+    output_cls = _resolve_composite_output_class(model_cls)
+    output_fields = tuple(
+        f.name for f in dataclasses.fields(output_cls) if f.name not in ("token_accuracy", "halo_loss_metrics")
+    )
+    orig_sig = inspect.signature(orig_forward)
+    var_kw_name = next(
+        (name for name, p in orig_sig.parameters.items() if p.kind is inspect.Parameter.VAR_KEYWORD), None
+    )
+    backbone_sig_cache: dict[type, tuple[frozenset[str], bool]] = {}
+
+    def _backbone_signature(backbone: nn.Module) -> tuple[frozenset[str], bool]:
+        b_cls = type(backbone)
+        if "forward" not in backbone.__dict__ and b_cls in backbone_sig_cache:
+            return backbone_sig_cache[b_cls]
+        params = inspect.signature(backbone.forward).parameters
+        names = frozenset(params)
+        takes_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "forward" not in backbone.__dict__:
+            backbone_sig_cache[b_cls] = (names, takes_var_kw)
+        return names, takes_var_kw
+
+    @functools.wraps(orig_forward)
+    def composite_ce_forward(
+        self,
+        *args,
+        skip_logits: bool | None = None,
+        return_token_accuracy: bool = False,
+        use_token_scaling: bool = False,
+        **kwargs,
+    ):
+        if (
+            not chunked_head_ce_enabled()
+            or skip_logits is not True
+            or use_token_scaling
+            or torch.compiler.is_compiling()
+        ):
+            return orig_forward(self, *args, **kwargs)
+
+        try:
+            bound = orig_sig.bind(self, *args, **kwargs)
+        except TypeError:
+            return orig_forward(self, *args, **kwargs)
+        explicit = dict(bound.arguments)
+        explicit.pop("self", None)
+        extra = dict(explicit.pop(var_kw_name, {})) if var_kw_name is not None else {}
+
+        labels = explicit.get("labels", extra.get("labels"))
+        logits_to_keep = explicit.get("logits_to_keep", extra.get("logits_to_keep", 0))
+        return_dict = explicit.get("return_dict", extra.get("return_dict", None))
+        if (
+            labels is None
+            or not isinstance(labels, torch.Tensor)
+            or labels.ndim != 2
+            or not (isinstance(logits_to_keep, int) and not isinstance(logits_to_keep, bool) and logits_to_keep == 0)
+            or return_dict is False
+            or getattr(self.config, "use_return_dict", True) is False
+            or any(extra.get(k) not in (None, 0, 0.0, False) for k in _UNSUPPORTED_LOSS_KWARGS)
+        ):
+            return orig_forward(self, *args, **kwargs)
+
+        # Verify label shape matches input sequence shape BEFORE running the backbone so mismatched labels never
+        # execute the backbone twice or advance a mutable cache.
+        input_ids = explicit.get("input_ids", extra.get("input_ids"))
+        inputs_embeds = explicit.get("inputs_embeds", extra.get("inputs_embeds"))
+        seq_source = input_ids if input_ids is not None else inputs_embeds
+        if seq_source is None or seq_source.shape[:2] != labels.shape:
+            return orig_forward(self, *args, **kwargs)
+
+        transform = resolve_head_transform_spec(type(self)).transform(self.config)
+        if not _head_is_chunkable(self, transform):
+            return orig_forward(self, *args, **kwargs)
+
+        # Resolve legacy past_key_values -> cache without clobbering it with a default cache=None.
+        if "past_key_values" in extra and "cache" not in explicit and "cache" in orig_sig.parameters:
+            explicit["cache"] = extra.pop("past_key_values")
+
+        num_items_in_batch = explicit.get("num_items_in_batch", extra.get("num_items_in_batch"))
+        ignore_index = explicit.get("ignore_index", extra.get("ignore_index", LABEL_IGNORE_INDEX))
+
+        backbone_params, backbone_takes_var_kw = _backbone_signature(self.model)
+        model_kwargs = {}
+        for key, value in explicit.items():
+            if key in _LOSS_ONLY_KWARGS:
+                continue
+            if backbone_takes_var_kw or key in backbone_params:
+                model_kwargs[key] = value
+        for key, value in extra.items():
+            if key in _LOSS_ONLY_KWARGS:
+                continue
+            if backbone_takes_var_kw or key in backbone_params:
+                model_kwargs[key] = value
+        if "return_dict" in backbone_params:
+            model_kwargs["return_dict"] = True
+
+        outputs = self.model(**model_kwargs)
+        hidden_states = outputs.last_hidden_state
+        hidden_states = transform.scale_hidden(hidden_states)
+        # Use the live lm_head weight/bias directly: pinned Inkling/Gemma composite forwards project all live output
+        # rows (including after grow_vocabulary / resize_token_embeddings).
+        weight, bias = self.lm_head.weight, self.lm_head.bias
+
+        shift_hidden = hidden_states[:, :-1, :]
+        targets = labels[:, 1:]
+
+        res = chunked_softcapped_linear_ce(
+            shift_hidden,
+            weight,
+            bias,
+            targets,
+            softcap=transform.softcap,
+            logit_scale=transform.logit_scale,
+            softcap_in_input_dtype=softcap_in_input_dtype,
+            ignore_index=ignore_index,
+            denom=num_items_in_batch,
+            return_metrics=bool(return_token_accuracy),
+        )
+
+        field_values = {}
+        for field_name in output_fields:
+            if field_name == "loss":
+                field_values[field_name] = res.loss
+            elif field_name == "logits":
+                field_values[field_name] = None
+            else:
+                field_values[field_name] = getattr(outputs, field_name, None)
+        if return_token_accuracy:
+            field_values["halo_loss_metrics"] = (res.correct_tokens, res.entropy_sum, res.valid_tokens)
+            field_values["token_accuracy"] = res.correct_tokens.to(torch.float32) / res.valid_tokens.clamp_min(1).to(
+                torch.float32
+            )
+        return output_cls(**field_values)
+
+    # Expose skip_logits in inspect.signature so DistributedSFTTrainer._forward_accepts_skip_logits sees it.
+    params = list(orig_sig.parameters.values())
+    existing = set(orig_sig.parameters)
+    insert_at = len(params) - 1 if var_kw_name is not None else len(params)
+    extra_params = [
+        inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default)
+        for name, default in (
+            ("skip_logits", None),
+            ("return_token_accuracy", False),
+            ("use_token_scaling", False),
+        )
+        if name not in existing
+    ]
+    composite_ce_forward.__signature__ = orig_sig.replace(
+        parameters=[*params[:insert_at], *extra_params, *params[insert_at:]]
+    )
+    setattr(composite_ce_forward, COMPOSITE_CE_MARKER, True)
+    setattr(composite_ce_forward, _COMPOSITE_CE_IN_DTYPE_ATTR, softcap_in_input_dtype)
+    return composite_ce_forward

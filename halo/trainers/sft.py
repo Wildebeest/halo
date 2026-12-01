@@ -14,6 +14,8 @@ from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.model_loading.liger.cross_entropy import COMPOSITE_CE_MARKER
+from halo.model_loading.liger.dispatch import LIGER_APPLIED_CONFIG_ATTR
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -86,6 +88,10 @@ def _record_loss_metrics(
         tokens = mask.sum()
         metrics.fraction("mean_token_accuracy", ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum(), tokens)
         metrics.fraction("entropy", (entropy_from_logits(shift_logits) * mask).sum(), tokens)
+    elif labels is not None and (loss_metrics := getattr(outputs, "halo_loss_metrics", None)) is not None:
+        correct_tokens, entropy_sum, valid_tokens = loss_metrics
+        metrics.fraction("mean_token_accuracy", correct_tokens, valid_tokens)
+        metrics.fraction("entropy", entropy_sum, valid_tokens)
     elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
         targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
         tokens = (targets != LABEL_IGNORE_INDEX).sum()
@@ -180,7 +186,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under
-        Liger, the skip-logits verdict, token accuracy and DFT's token scaling."""
+        Liger or the composite chunked-CE wrapper, the skip-logits verdict, token accuracy and DFT's token scaling."""
         if self.aux_loss_enabled:
             inputs["output_router_logits"] = True
         if self.args.use_liger_kernel:
@@ -195,6 +201,21 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             )
             inputs["return_token_accuracy"] = True
             inputs["use_token_scaling"] = self.args.loss_type == "dft"
+        elif (
+            self._has_composite_chunked_ce
+            and not self.LOSS_READS_LOGITS
+            and getattr(self.args, "loss_type", "nll") == "nll"
+        ):
+            inputs["skip_logits"] = (
+                self.model.training
+                or self.args.prediction_loss_only
+                or (
+                    self.compute_metrics is None
+                    and self.preprocess_logits_for_metrics is None
+                    and prediction_loss_only is not False
+                )
+            )
+            inputs["return_token_accuracy"] = True
 
     def _pad_to_cp_multiple(self, inputs) -> None:
         """Pad sequence columns in place to a multiple of ``cp_size``, with the tokenizer's pad id (never vocabulary
@@ -267,17 +288,32 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         except (TypeError, ValueError):
             return False
 
+    @cached_property
+    def _has_composite_chunked_ce(self) -> bool:
+        """Whether the unwrapped base model carries the composite chunked-CE wrapper enabled by Liger setup (resolved
+        through PEFT/FSDP2 even after ``finalize_liger_after_direct_load`` clears ``use_liger_kernel``)."""
+        if not isinstance(getattr(self, "model", None), torch.nn.Module):
+            return False
+        model = self._top_level_model()
+        base = base_transformers_model(model)
+        if not getattr(getattr(base, "forward", None), COMPOSITE_CE_MARKER, False):
+            return False
+        applied = getattr(getattr(base, "config", None), LIGER_APPLIED_CONFIG_ATTR, None)
+        if applied is not None:
+            return bool(applied.get("cross_entropy"))
+        return bool(getattr(self.args, "use_liger_kernel", False))
+
     def prediction_step(self, model, inputs, prediction_loss_only, ignore_keys=None):
-        """Route loss-only eval through Liger's fused CE rather than materialize full ``[B, S, vocab]`` fp32 logits;
-        every other clause names a consumer that still needs real logits."""
+        """Route loss-only eval through Liger's fused CE or the composite chunked-CE wrapper rather than materialize
+        full ``[B, S, vocab]`` fp32 logits; every other clause names a consumer that still needs real logits."""
+        use_composite_ce = self._has_composite_chunked_ce and getattr(self.args, "loss_type", "nll") == "nll"
         if (
             prediction_loss_only
             and not self.LOSS_READS_LOGITS
             and not self.parallelism_config.is_cp_mode
-            and self.args.use_liger_kernel
             and "skip_logits" not in inputs
             and inputs.get("labels") is not None
-            and self._forward_accepts_skip_logits
+            and ((self.args.use_liger_kernel and self._forward_accepts_skip_logits) or use_composite_ce)
         ):
             inputs = {**inputs, "skip_logits": True}
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)

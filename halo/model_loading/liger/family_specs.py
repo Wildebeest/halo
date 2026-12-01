@@ -42,6 +42,12 @@ class LigerFamilySpec:
     glu_mlp: tuple[str, ...] = ()
     # `*ForCausalLM` classes whose forward the generic fused loss reproduces exactly.
     causal_lm: tuple[str, ...] = ()
+    # Composite `*ForConditionalGeneration` classes served by Halo's host-sync-free chunked linear CE when
+    # ``skip_logits=True`` (SFT training and loss-only eval), preserving softcap, vocab cut, accuracy and entropy.
+    composite_lm: tuple[str, ...] = ()
+    # True when the composite's native head applies logit softcapping in the projection dtype (e.g. Gemma 4 bf16)
+    # rather than after casting logits to fp32 (e.g. Inkling 2).
+    softcap_in_input_dtype: bool = False
     # The head casts its logits to fp32, which a forward with no labels keeps: a log-softmax over them runs in that dtype.
     fp32_logits: bool = False
     # The head adds the router aux loss after the projection the fused loss replaces, so the fused forward refuses
@@ -70,7 +76,8 @@ class LigerFamilySpec:
         # The remote patch runs only on a module defining every identifying class, which is what lets
         # a revision that renamed one be reported rather than fail its model load.
         unidentified = sorted(
-            set(self.rms_norm + self.gated_rms_norm + self.glu_mlp + self.causal_lm) - set(self.remote_classes)
+            set(self.rms_norm + self.gated_rms_norm + self.glu_mlp + self.causal_lm + self.composite_lm)
+            - set(self.remote_classes)
         )
         if self.remote_classes and unidentified:
             raise ValueError(
@@ -267,6 +274,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
         glu_mlp=("Gemma4TextMLP",),
+        composite_lm=("Gemma4ForConditionalGeneration",),
+        softcap_in_input_dtype=True,
         delegates_to_upstream=True,
         upstream_off=("geglu", "rms_norm"),
     ),
@@ -286,6 +295,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm=("Inkling2RMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        composite_lm=("Inkling2ForConditionalGeneration",),
     ),
     # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm.
     LigerFamilySpec(
@@ -294,6 +304,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm=("Inkling2LoopRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        composite_lm=("Inkling2LoopForConditionalGeneration",),
     ),
     # LFM-2, dense and MoE. The only families on the roster whose rotary is Liger's (full head_dim,
     # `rotate_half` over concatenated halves). Their MLPs project through `w1`/`w3`/`w2` with a
