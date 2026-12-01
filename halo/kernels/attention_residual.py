@@ -676,7 +676,7 @@ def warm_attention_residual_kernels(
     """Compile every forward and backward Triton binary for the family's query counts and state dtype pairs."""
     if device.type != "cuda" or not attn_residual_kernel_enabled():
         return
-    with torch.cuda.device(device):
+    with torch.cuda.device(device), torch.inference_mode(False), torch.enable_grad():
         for block_dtype, partial_dtype in dtype_pairs:
             k_counts = (2, 0) if block_dtype != partial_dtype else (2,)
             for k_prev in k_counts:

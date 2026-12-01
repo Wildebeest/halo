@@ -9,10 +9,12 @@ from __future__ import annotations
 import copy
 import time
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
 
+import halo.models.families.inkling2 as inkling2_family
 from halo.env import env_pinned
 from halo.kernels.attention_residual import (
     _attn_res_bwd_dots_kernel,
@@ -107,32 +109,26 @@ def check_strided_autocast_and_independent_grads():
         torch.testing.assert_close(got_out, ref_out, rtol=0, atol=0)
 
 
+def _compiled_binaries(kernel) -> int:
+    return len(kernel.device_caches[torch.cuda.current_device()][0])
+
+
 def check_mini_loop_and_warmup_jit_stability():
     apply_inkling2_patches()
     torch.manual_seed(0)
-    model_on = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).to(DEV, dtype=torch.bfloat16)
-    excite_messages(model_on)
-    model_on.config._attn_implementation = "eager"
-    model_off = copy.deepcopy(model_on)
-
-    # Warm up first, then verify JIT cache count stays constant across real forward+backward.
-    _warm_inkling2_attention_residual(model_on)
-    kernels = (
-        _attn_res_stats_fwd_kernel,
-        _attn_res_mix_fwd_kernel,
-        _attn_res_bwd_dots_kernel,
-        _attn_res_bwd_dx_kernel,
-    )
-    cache_before = tuple(len(getattr(k, "cache", {})) for k in kernels)
+    model_fp32 = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).to(DEV, dtype=torch.float32)
+    excite_messages(model_fp32)
+    model_fp32.config._attn_implementation = "eager"
 
     ids = torch.randint(
-        3, model_on.config.vocab_size, (2, 24), device=DEV, generator=torch.Generator(DEV).manual_seed(4)
+        3, model_fp32.config.vocab_size, (2, 24), device=DEV, generator=torch.Generator(DEV).manual_seed(4)
     )
-    probe = torch.randn(2, 24, model_on.config.vocab_size, device=DEV, generator=torch.Generator(DEV).manual_seed(5))
+    probe = torch.randn(2, 24, model_fp32.config.vocab_size, device=DEV, generator=torch.Generator(DEV).manual_seed(5))
 
+    # 1. Exact FP32 end-to-end looped-model parity across checkpointing modes (avoids BF16 MoE top-k tie flips).
     for ckpt_mode in ("off", "reentrant", "non_reentrant"):
-        m_on = copy.deepcopy(model_on).train()
-        m_off = copy.deepcopy(model_off).train()
+        m_on = copy.deepcopy(model_fp32).train()
+        m_off = copy.deepcopy(model_fp32).train()
         if ckpt_mode != "off":
             kwargs = {"use_reentrant": ckpt_mode == "reentrant"}
             m_on.gradient_checkpointing_enable(gradient_checkpointing_kwargs=kwargs)
@@ -145,17 +141,104 @@ def check_mini_loop_and_warmup_jit_stability():
             out_on = m_on(input_ids=ids, use_cache=False).logits
             (out_on.float() * probe).sum().backward()
 
-        torch.testing.assert_close(out_on.float(), out_off.float(), rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(out_on, out_off, rtol=1e-4, atol=1e-4)
         for (n1, p1), (_, p2) in zip(m_on.named_parameters(), m_off.named_parameters(), strict=True):
             assert (p1.grad is None) == (p2.grad is None), n1
             if p1.grad is not None:
-                gap = (
-                    (p1.grad.float() - p2.grad.float()).abs().max() / p2.grad.float().abs().max().clamp(min=1e-4)
-                ).item()
-                assert gap < 5e-2, f"{ckpt_mode} {n1} grad gap {gap:.3e}"
+                gap = ((p1.grad - p2.grad).abs().max() / p2.grad.abs().max().clamp(min=1e-4)).item()
+                assert gap < 1e-3, f"fp32 {ckpt_mode} {n1} grad gap {gap:.3e}"
 
-    cache_after = tuple(len(getattr(k, "cache", {})) for k in kernels)
+    # 2. BF16 warm-up (under no_grad) + Triton device_caches stability + per-call residual parity across checkpointing.
+    model_bf16 = copy.deepcopy(model_fp32).to(dtype=torch.bfloat16)
+    kernels = (
+        _attn_res_stats_fwd_kernel,
+        _attn_res_mix_fwd_kernel,
+        _attn_res_bwd_dots_kernel,
+        _attn_res_bwd_dx_kernel,
+    )
+    for k in kernels:
+        k.device_caches.clear()
+    with torch.no_grad():
+        _warm_inkling2_attention_residual(model_bf16)
+    cache_before = tuple(_compiled_binaries(k) for k in kernels)
+    assert all(c > 0 for c in cache_before), f"warmup compiled zero binaries: {cache_before}"
+
+    per_call_max_gap = 0.0
+    fused_calls = 0
+    orig_fused = inkling2_family.fused_attention_residual
+
+    def _counting_fused(*args, **kwargs):
+        nonlocal fused_calls
+        fused_calls += 1
+        return orig_fused(*args, **kwargs)
+
+    bf16_ref_out = None
+    bf16_ref_grads: dict[str, torch.Tensor | None] = {}
+    for ckpt_mode in ("off", "reentrant", "non_reentrant"):
+        m_bf16 = copy.deepcopy(model_bf16).train()
+        if ckpt_mode != "off":
+            m_bf16.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": ckpt_mode == "reentrant"}
+            )
+
+        handles = []
+        seen_kinds: set[str] = set()
+        if ckpt_mode == "off":
+
+            def _verify_residual_hook(mod, args, output):
+                nonlocal per_call_max_gap
+                seen_kinds.add(mod.__class__.__name__)
+                with torch.no_grad(), env_pinned("HALO_ATTN_RESIDUAL_KERNEL", "0"):
+                    ref = mod.forward(*args)
+                got_t = torch.stack(output) if isinstance(output, tuple) else output
+                ref_t = torch.stack(ref) if isinstance(ref, tuple) else ref
+                per_call_max_gap = max(per_call_max_gap, (got_t - ref_t).abs().max().item())
+                torch.testing.assert_close(got_t, ref_t, rtol=1e-4, atol=1e-4)
+
+            for mod in m_bf16.modules():
+                if mod.__class__.__name__.endswith(("BlockAttentionResidual", "MessageAttentionResidual")):
+                    handles.append(mod.register_forward_hook(_verify_residual_hook))
+
+        try:
+            with (
+                env_pinned("HALO_ATTN_RESIDUAL_KERNEL", "1"),
+                mock.patch.object(inkling2_family, "fused_attention_residual", side_effect=_counting_fused),
+            ):
+                calls_before = fused_calls
+                out_bf16 = m_bf16(input_ids=ids, use_cache=False).logits
+                (out_bf16.float() * probe).sum().backward()
+                assert fused_calls > calls_before, f"bf16 {ckpt_mode} bypassed fused_attention_residual"
+        finally:
+            for h in handles:
+                h.remove()
+
+        assert torch.isfinite(out_bf16).all()
+        if ckpt_mode == "off":
+            assert any(k.endswith("BlockAttentionResidual") for k in seen_kinds), seen_kinds
+            assert any(k.endswith("MessageAttentionResidual") for k in seen_kinds), seen_kinds
+            bf16_ref_out = out_bf16.detach().clone()
+            bf16_ref_grads = {}
+            for n, p in m_bf16.named_parameters():
+                if p.grad is not None:
+                    assert torch.isfinite(p.grad).all(), f"bf16 off {n} non-finite grad"
+                    bf16_ref_grads[n] = p.grad.detach().clone()
+                else:
+                    bf16_ref_grads[n] = None
+        else:
+            torch.testing.assert_close(out_bf16, bf16_ref_out, rtol=1e-4, atol=1e-4)
+            for n, p in m_bf16.named_parameters():
+                ref_g = bf16_ref_grads[n]
+                assert (p.grad is None) == (ref_g is None), f"bf16 {ckpt_mode} {n} grad presence mismatch"
+                if p.grad is not None:
+                    assert torch.isfinite(p.grad).all(), f"bf16 {ckpt_mode} {n} non-finite grad"
+                    torch.testing.assert_close(p.grad, ref_g, rtol=1e-3, atol=1e-3)
+
+    cache_after = tuple(_compiled_binaries(k) for k in kernels)
     assert cache_after == cache_before, f"JIT cache grew after warmup: {cache_before} -> {cache_after}"
+    log(
+        f"  mini loop fp32 parity + bf16 per-call max gap {per_call_max_gap:.2e} "
+        f"({fused_calls} fused calls, JIT binaries stable {cache_after})"
+    )
 
 
 def check_small_shape_speed_and_peak_memory():

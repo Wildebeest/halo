@@ -31,7 +31,26 @@ def short_conv_kernel_enabled() -> bool:
     return env_flag("HALO_SHORT_CONV_KERNEL", default=True)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "B",
+        "S",
+        "H",
+        "stride_xb",
+        "stride_xt",
+        "stride_wk",
+        "stride_wc",
+        "stride_db",
+        "stride_dt",
+        "stride_dh",
+        "stride_mb",
+        "stride_mt",
+        "stride_ib",
+        "stride_it",
+        "stride_yb",
+        "stride_yt",
+    ]
+)
 def _short_conv_fwd_kernel(
     x_ptr,
     w_ptr,
@@ -154,7 +173,26 @@ def _short_conv_fwd_kernel(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "B",
+        "S",
+        "H",
+        "stride_dyb",
+        "stride_dyt",
+        "stride_wk",
+        "stride_wc",
+        "stride_db",
+        "stride_dt",
+        "stride_dh",
+        "stride_mb",
+        "stride_mt",
+        "stride_ib",
+        "stride_it",
+        "stride_dxb",
+        "stride_dxt",
+    ]
+)
 def _short_conv_bwd_dx_kernel(
     dy_ptr,
     w_ptr,
@@ -271,7 +309,23 @@ def _short_conv_bwd_dx_kernel(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "B",
+        "S",
+        "stride_dyb",
+        "stride_dyt",
+        "stride_xb",
+        "stride_xt",
+        "stride_mb",
+        "stride_mt",
+        "stride_ib",
+        "stride_it",
+        "stride_ddb",
+        "stride_ddt",
+        "stride_ddh",
+    ]
+)
 def _short_conv_bwd_ddyn_kernel(
     dy_ptr,
     x_ptr,
@@ -367,7 +421,26 @@ def _short_conv_bwd_ddyn_kernel(
         tl.store(ddyn_base + lag * stride_ddk, acc.to(ddyn_ptr.dtype.element_ty), mask=t_mask)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "B",
+        "S",
+        "H",
+        "num_t_blocks_per_b",
+        "total_tiles",
+        "num_chunks",
+        "stride_dyb",
+        "stride_dyt",
+        "stride_xb",
+        "stride_xt",
+        "stride_mb",
+        "stride_mt",
+        "stride_ib",
+        "stride_it",
+        "stride_p_chunk",
+        "stride_p_k",
+    ]
+)
 def _short_conv_bwd_dw_kernel(
     dy_ptr,
     x_ptr,
@@ -409,9 +482,10 @@ def _short_conv_bwd_dw_kernel(
 
     acc = tl.zeros([BLOCK_C], dtype=tl.float32)
     tile_id = pid_chunk
-    num_t_blocks_i64 = num_t_blocks_per_b.to(tl.int64)
-    total_tiles_i64 = total_tiles.to(tl.int64)
-    num_chunks_i64 = num_chunks.to(tl.int64)
+    zero_i64 = tl.zeros((), dtype=tl.int64)
+    num_t_blocks_i64 = zero_i64 + num_t_blocks_per_b
+    total_tiles_i64 = zero_i64 + total_tiles
+    num_chunks_i64 = zero_i64 + num_chunks
     while tile_id < total_tiles_i64:
         b_i64 = tile_id // num_t_blocks_i64
         t_block = tile_id - b_i64 * num_t_blocks_i64
