@@ -25,10 +25,6 @@ from tests.common.rank_log import log
 DEV = "cuda"
 
 
-def _compiled_binaries(kernel) -> int:
-    return len(kernel.device_caches[torch.cuda.current_device()][0])
-
-
 def check_l2_clip_variants_and_boundaries():
     apply_inkling2_patches()
     cfg = SimpleNamespace(log_scaling_alpha=0.15, log_scaling_n_floor=16.0)
@@ -36,7 +32,7 @@ def check_l2_clip_variants_and_boundaries():
 
     for mod, prefix in ((m_small, "Inkling2"), (m_loop, "Inkling2Loop")):
         for dtype in (torch.float32, torch.bfloat16):
-            for dim in (32, 128, 320):  # covers both single-pass (<=256) and tiled (>256)
+            for dim in (16, 24, 32, 64, 128, 320):  # covers all fast multi-row, generic single-pass, and tiled
                 x_base = torch.randn(2, 24, 4, dim, device=DEV, dtype=dtype, generator=gen) * 2.0
                 # Include exact zero vector and vectors on both sides + equality of threshold=5.0.
                 x_base[0, 0, 0].zero_()
@@ -112,7 +108,7 @@ def check_unweighted_rms_norm_and_gated_output_peft():
 
     for dtype in (torch.float32, torch.bfloat16):
         tol = 1e-4 if dtype == torch.float32 else 2e-2
-        for dim in (128, 576):
+        for dim in (16, 32, 64, 128, 576):
             norm = m_loop.Inkling2LoopUnweightedRMSNorm(eps=1e-6).to(DEV)
             x = torch.randn(2, 33, 4, dim, device=DEV, dtype=dtype, generator=gen)
             probe = torch.randn_like(x)
@@ -182,8 +178,12 @@ def check_unweighted_rms_norm_and_gated_output_peft():
 def check_warmup_and_speed():
     apply_inkling2_patches()
     kernels = (
+        lc._unweighted_rms_norm_fast_fwd_kernel,
+        lc._unweighted_rms_norm_fast_bwd_kernel,
         lc._unweighted_rms_norm_fwd_kernel,
         lc._unweighted_rms_norm_bwd_kernel,
+        lc._l2_clip_fast_fwd_kernel,
+        lc._l2_clip_fast_bwd_kernel,
         lc._l2_clip_fwd_kernel,
         lc._l2_clip_bwd_kernel,
         lc._sigmoid_mul_fwd_kernel,
@@ -192,9 +192,14 @@ def check_warmup_and_speed():
     for k in kernels:
         k.device_caches.clear()
     with torch.inference_mode():
-        lc.warm_l2_clip_kernels(device=torch.device(DEV), dtypes=(torch.bfloat16,), scale_dtypes=(torch.bfloat16,))
-    before = tuple(_compiled_binaries(k) for k in kernels)
-    assert all(c > 0 for c in before), f"warmup compiled zero binaries: {before}"
+        lc.warm_l2_clip_kernels(
+            device=torch.device(DEV),
+            dtypes=(torch.bfloat16,),
+            scale_dtypes=(torch.bfloat16,),
+            fast_dims=(16, 128),
+        )
+    before = tuple(set(k.device_caches[torch.cuda.current_device()][0].keys()) for k in kernels)
+    assert all(len(s) > 0 for s in before), f"warmup compiled zero binaries: {[len(s) for s in before]}"
 
     gen = torch.Generator(device=DEV).manual_seed(61)
     cfg = SimpleNamespace(log_scaling_alpha=0.1, log_scaling_n_floor=256.0)
@@ -203,6 +208,50 @@ def check_warmup_and_speed():
     x = torch.randn(1, 8192, 16, 128, device=DEV, dtype=torch.bfloat16, generator=gen).requires_grad_(True)
     pos = torch.arange(8192, device=DEV).unsqueeze(0)
     probe = torch.randn_like(x)
+
+    # Exercise D=16 multi-row, scale-only backward (frozen x), +1 offset slice, and 1<<32 singleton stride.
+    with env_pinned("HALO_L2_CLIP_KERNEL", "1"):
+        rpb = m_loop.Inkling2LoopLogScaledL2Clip(cfg, 24, 16, 10.0).to(DEV, dtype=torch.bfloat16)
+        rpb.scale.requires_grad_(True)
+        x_rpb_frozen = torch.randn(2, 65, 24, 16, device=DEV, dtype=torch.bfloat16, generator=gen)
+        pos_rpb = torch.arange(65, device=DEV).unsqueeze(0)
+        y_rpb = rpb(x_rpb_frozen, pos_rpb)
+        y_rpb.float().sum().backward()
+        assert rpb.scale.grad is not None and torch.isfinite(rpb.scale.grad).all()
+        with env_pinned("HALO_L2_CLIP_KERNEL", "0"):
+            rpb_ref = copy.deepcopy(rpb)
+            rpb_ref.scale.grad = None
+            rpb_ref(x_rpb_frozen, pos_rpb).float().sum().backward()
+        torch.testing.assert_close(rpb.scale.grad.float(), rpb_ref.scale.grad.float(), rtol=2e-2, atol=2e-2)
+
+        # Unclipped row with huge finite FP32 dy must not produce inf * 0 -> NaN, and NaN input must propagate.
+        for edge_dim in (16, 24):
+            x_huge = torch.ones((2, edge_dim), device=DEV, dtype=torch.float32, requires_grad=True)
+            y_huge = lc.fused_l2_clip(x_huge, threshold=10.0)
+            y_huge.backward(torch.full_like(y_huge, float(2**125)))
+            assert torch.isfinite(x_huge.grad).all(), f"unclipped huge dy produced NaN for D={edge_dim}"
+            torch.testing.assert_close(x_huge.grad, torch.full_like(x_huge, float(2**125)))
+
+            x_nan = torch.ones((2, edge_dim), device=DEV, dtype=torch.float32)
+            x_nan[0, 0] = float("nan")
+            y_nan = lc.fused_l2_clip(x_nan, threshold=10.0)
+            assert torch.isnan(y_nan[0]).all() and torch.isfinite(y_nan[1]).all()
+
+        # True contiguous +1-offset misaligned slice and 1<<32 singleton stride must not grow the JIT cache.
+        storage = torch.randn(4 * 16 + 1, device=DEV, dtype=torch.bfloat16, generator=gen)
+        x_mis = storage[1:].view(4, 16)
+        assert x_mis.is_contiguous() and (x_mis.data_ptr() % 16) != 0
+        x_mis = x_mis.detach().requires_grad_(True)
+        lc.fused_l2_clip(x_mis, threshold=10.0).float().sum().backward()
+        lc.fused_unweighted_rms_norm(x_mis).float().sum().backward()
+        x_big_stride = (
+            torch.randn(128, device=DEV, dtype=torch.bfloat16, generator=gen)
+            .as_strided((1, 128), (1 << 32, 1))
+            .detach()
+            .requires_grad_(True)
+        )
+        lc.fused_l2_clip(x_big_stride, threshold=10.0).float().sum().backward()
+        lc.fused_unweighted_rms_norm(x_big_stride).float().sum().backward()
 
     def _bench(fn, flag: str) -> float:
         with env_pinned("HALO_L2_CLIP_KERNEL", flag):
@@ -244,12 +293,13 @@ def check_warmup_and_speed():
     ts_on = _bench(_run_sig, "1")
     ts_off = _bench(_run_sig, "0")
 
-    after = tuple(_compiled_binaries(k) for k in kernels)
-    assert after == before, f"JIT cache grew after warmup: {before} -> {after}"
+    after = tuple(set(k.device_caches[torch.cuda.current_device()][0].keys()) for k in kernels)
+    assert after == before, f"JIT cache grew after warmup: {[len(s) for s in before]} -> {[len(s) for s in after]}"
+    counts = tuple(len(s) for s in after)
     log(
         f"  LogScaledL2Clip 1x8192x16x128: eager {t_off:.2f} ms vs fused {t_on:.2f} ms ({t_off / t_on:.2f}x); "
         f"UnweightedRMSNorm: {tu_off:.2f} vs {tu_on:.2f} ms ({tu_off / tu_on:.2f}x); "
-        f"SigmoidMul: {ts_off:.2f} vs {ts_on:.2f} ms ({ts_off / ts_on:.2f}x); JIT stable {after}"
+        f"SigmoidMul: {ts_off:.2f} vs {ts_on:.2f} ms ({ts_off / ts_on:.2f}x); JIT stable {counts}"
     )
     assert t_on < t_off and tu_on < tu_off and ts_on < ts_off
 

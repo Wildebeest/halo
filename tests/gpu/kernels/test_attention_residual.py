@@ -19,6 +19,7 @@ from halo.env import env_pinned
 from halo.kernels.attention_residual import (
     _attn_res_bwd_dots_kernel,
     _attn_res_bwd_dx_kernel,
+    _attn_res_bwd_prep_kernel,
     _attn_res_mix_fwd_kernel,
     _attn_res_stats_fwd_kernel,
     fused_attention_residual,
@@ -108,9 +109,23 @@ def check_strided_autocast_and_independent_grads():
         assert got_out.dtype == ref_out.dtype
         torch.testing.assert_close(got_out, ref_out, rtol=0, atol=0)
 
-
-def _compiled_binaries(kernel) -> int:
-    return len(kernel.device_caches[torch.cuda.current_device()][0])
+    # Lazy-negative contiguous FP32 query and grad_out views must resolve sign before Triton reads storage.
+    b_neg = torch.randn(2, 17, 3, 256, device=DEV, dtype=torch.bfloat16, generator=gen)
+    p_neg = torch.randn(2, 17, 256, device=DEV, dtype=torch.float32, generator=gen)
+    q_pos = torch.randn(4, 256, device=DEV, dtype=torch.float32, generator=gen)
+    g_pos = torch.randn(2, 17, 4, 256, device=DEV, dtype=torch.float32, generator=gen)
+    q_neg_view = torch.ops.aten._neg_view(q_pos)
+    g_neg_view = torch.ops.aten._neg_view(g_pos)
+    assert q_neg_view.is_neg() and g_neg_view.is_neg()
+    b1, p1 = b_neg.clone().requires_grad_(True), p_neg.clone().requires_grad_(True)
+    b0, p0 = b_neg.clone().requires_grad_(True), p_neg.clone().requires_grad_(True)
+    o1 = fused_attention_residual(b1, p1, q_neg_view)
+    o1.backward(g_neg_view)
+    o0 = _reference_residual(b0, p0, -q_pos)
+    o0.backward(-g_pos)
+    torch.testing.assert_close(o1, o0, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(b1.grad.float(), b0.grad.float(), rtol=1e-2, atol=2e-2)
+    torch.testing.assert_close(p1.grad, p0.grad, rtol=1e-4, atol=1e-4)
 
 
 def check_mini_loop_and_warmup_jit_stability():
@@ -154,14 +169,16 @@ def check_mini_loop_and_warmup_jit_stability():
         _attn_res_stats_fwd_kernel,
         _attn_res_mix_fwd_kernel,
         _attn_res_bwd_dots_kernel,
+        _attn_res_bwd_prep_kernel,
         _attn_res_bwd_dx_kernel,
     )
     for k in kernels:
         k.device_caches.clear()
     with torch.no_grad():
         _warm_inkling2_attention_residual(model_bf16)
-    cache_before = tuple(_compiled_binaries(k) for k in kernels)
-    assert all(c > 0 for c in cache_before), f"warmup compiled zero binaries: {cache_before}"
+    dev_idx = torch.cuda.current_device()
+    cache_before = tuple(set(k.device_caches[dev_idx][0].keys()) for k in kernels)
+    assert all(len(s) > 0 for s in cache_before), f"warmup compiled zero binaries: {[len(s) for s in cache_before]}"
 
     per_call_max_gap = 0.0
     fused_calls = 0
@@ -237,11 +254,14 @@ def check_mini_loop_and_warmup_jit_stability():
                     ).item()
                     assert gap < grad_tol, f"bf16 {ckpt_mode} {n} grad gap {gap:.3e} >= {grad_tol}"
 
-    cache_after = tuple(_compiled_binaries(k) for k in kernels)
-    assert cache_after == cache_before, f"JIT cache grew after warmup: {cache_before} -> {cache_after}"
+    cache_after = tuple(set(k.device_caches[dev_idx][0].keys()) for k in kernels)
+    assert cache_after == cache_before, (
+        f"JIT cache grew after warmup: {[len(s) for s in cache_before]} -> {[len(s) for s in cache_after]}"
+    )
+    counts = tuple(len(s) for s in cache_after)
     log(
         f"  mini loop fp32 parity + bf16 per-call max gap {per_call_max_gap:.2e} "
-        f"({fused_calls} fused calls, JIT binaries stable {cache_after})"
+        f"({fused_calls} fused calls, JIT binaries stable {counts})"
     )
 
 
@@ -298,6 +318,12 @@ def run(ctx) -> dict:
     record_check(checks, "q1_k0_bf16_bf16_frozen", lambda: check_parity(1, 0, torch.bfloat16, torch.bfloat16, False))
     record_check(checks, "q3_k8_bf16_fp32_frozen", lambda: check_parity(3, 8, torch.bfloat16, torch.float32, False))
     record_check(checks, "q4_k8_bf16_fp32_train_q", lambda: check_parity(4, 8, torch.bfloat16, torch.float32, True))
+    record_check(
+        checks, "q4_k15_bf16_fp32_last_fused", lambda: check_parity(4, 15, torch.bfloat16, torch.float32, True)
+    )
+    record_check(
+        checks, "q4_k16_bf16_fp32_cap_plus_1", lambda: check_parity(4, 16, torch.bfloat16, torch.float32, True)
+    )
     record_check(checks, "q3_k1_fp16_fp64_train_q", lambda: check_parity(3, 1, torch.float16, torch.float64, True))
     record_check(checks, "strided_autocast_and_independent_grads", check_strided_autocast_and_independent_grads)
     record_check(checks, "mini_loop_and_warmup_jit_stability", check_mini_loop_and_warmup_jit_stability)

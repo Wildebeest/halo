@@ -188,9 +188,21 @@ def _fwd_tile_config(head_dim: int) -> tuple[int, int, int, int]:
 
 
 def _ensure_unit_aligned(tensor: torch.Tensor) -> torch.Tensor:
-    if tensor.stride(-1) != 1 or (tensor.data_ptr() % 16) != 0:
-        return tensor.contiguous()
+    if tensor.is_neg():
+        tensor = tensor.resolve_neg()
+    bad_pitch = any(s > 1 and (st % 16) != 0 for s, st in zip(tensor.shape[:-1], tensor.stride()[:-1], strict=True))
+    if tensor.stride(-1) != 1 or bad_pitch:
+        tensor = tensor.contiguous()
+    if tensor.numel() > 0 and (tensor.data_ptr() % 16) != 0:
+        tensor = tensor.clone(memory_format=torch.contiguous_format)
     return tensor
+
+
+def _canonical_strides_4d(tensor: torch.Tensor) -> tuple[int, int, int]:
+    """Zero unused singleton outer strides so Triton keeps one 16-aligned specialization key."""
+    s0, s1, s2, _ = tensor.shape
+    st0, st1, st2, _ = tensor.stride()
+    return (st0 if s0 > 1 else 0, st1 if s1 > 1 else 0, st2 if s2 > 1 else 0)
 
 
 @triton.jit(
@@ -673,8 +685,10 @@ class _FusedInkling2AttentionFn(torch.autograd.Function):
         position_bias = _ensure_unit_aligned(position_bias)
 
         sinks_3d = sinks.squeeze(-1) if sinks.dim() == 4 else sinks
-        if (sinks_3d.data_ptr() % 16) != 0:
-            sinks_3d = sinks_3d.contiguous()
+        if sinks_3d.is_neg():
+            sinks_3d = sinks_3d.resolve_neg()
+        if sinks_3d.numel() > 0 and (sinks_3d.data_ptr() % 16) != 0:
+            sinks_3d = sinks_3d.clone(memory_format=torch.contiguous_format)
 
         batch, heads, length, head_dim = query.shape
         kv_heads = key.shape[1]
@@ -686,6 +700,13 @@ class _FusedInkling2AttentionFn(torch.autograd.Function):
         out = torch.empty((batch, length, heads, head_dim), device=query.device, dtype=query.dtype)
         max_log2 = torch.empty((batch, heads, length), device=query.device, dtype=torch.float32)
         log_l2 = torch.empty((batch, heads, length), device=query.device, dtype=torch.float32)
+
+        sq_b, sq_h, sq_l = _canonical_strides_4d(query)
+        sk_b, sk_h, sk_l = _canonical_strides_4d(key)
+        sv_b, sv_h, sv_l = _canonical_strides_4d(value)
+        sb_b, sb_h, sb_l = _canonical_strides_4d(position_bias)
+        ss_b, ss_h, ss_l = sinks_3d.stride()
+        so_b, so_l, so_h = _canonical_strides_4d(out)
 
         with torch.cuda.device(query.device):
             _inkling2_attn_fwd_kernel[(triton.cdiv(length, f_bm), batch * heads)](
@@ -704,24 +725,24 @@ class _FusedInkling2AttentionFn(torch.autograd.Function):
                 gqa,
                 length,
                 extent,
-                query.stride(0),
-                query.stride(1),
-                query.stride(2),
-                key.stride(0),
-                key.stride(1),
-                key.stride(2),
-                value.stride(0),
-                value.stride(1),
-                value.stride(2),
-                position_bias.stride(0),
-                position_bias.stride(1),
-                position_bias.stride(2),
-                sinks_3d.stride(0),
-                sinks_3d.stride(1),
-                sinks_3d.stride(2),
-                out.stride(0),
-                out.stride(1),
-                out.stride(2),
+                sq_b,
+                sq_h,
+                sq_l,
+                sk_b,
+                sk_h,
+                sk_l,
+                sv_b,
+                sv_h,
+                sv_l,
+                sb_b,
+                sb_h,
+                sb_l,
+                ss_b,
+                ss_h,
+                ss_l,
+                so_b,
+                so_l,
+                so_h,
                 scale_log2,
                 D=head_dim,
                 HAS_PAD=has_pad,
@@ -765,6 +786,11 @@ class _FusedInkling2AttentionFn(torch.autograd.Function):
         delta = torch.empty_like(max_log2)
         dsinks_3d = torch.empty((batch, heads, length), device=query.device, dtype=sinks_3d.dtype)
 
+        so_b, so_l, so_h = _canonical_strides_4d(out)
+        sdo_b, sdo_l, sdo_h = _canonical_strides_4d(grad_out)
+        ss_b, ss_h, ss_l = sinks_3d.stride()
+        sds_b, sds_h, sds_l = dsinks_3d.stride()
+
         with torch.cuda.device(query.device):
             _inkling2_attn_bwd_preprocess_kernel[(triton.cdiv(length, 64), batch * heads)](
                 out,
@@ -777,18 +803,18 @@ class _FusedInkling2AttentionFn(torch.autograd.Function):
                 batch,
                 heads,
                 length,
-                out.stride(0),
-                out.stride(1),
-                out.stride(2),
-                grad_out.stride(0),
-                grad_out.stride(1),
-                grad_out.stride(2),
-                sinks_3d.stride(0),
-                sinks_3d.stride(1),
-                sinks_3d.stride(2),
-                dsinks_3d.stride(0),
-                dsinks_3d.stride(1),
-                dsinks_3d.stride(2),
+                so_b,
+                so_l,
+                so_h,
+                sdo_b,
+                sdo_l,
+                sdo_h,
+                ss_b,
+                ss_h,
+                ss_l,
+                sds_b,
+                sds_h,
+                sds_l,
                 D=head_dim,
                 BM=64,
                 num_warps=4,
@@ -803,6 +829,15 @@ class _FusedInkling2AttentionFn(torch.autograd.Function):
             dv = torch.empty((batch, length, kv_heads, head_dim), device=query.device, dtype=query.dtype)
             dbias = torch.zeros((batch, heads, length, extent), device=query.device, dtype=position_bias.dtype)
             num_kv_blocks = triton.cdiv(length, _BWD_BN)
+
+            sq_b, sq_h, sq_l = _canonical_strides_4d(query)
+            sk_b, sk_h, sk_l = _canonical_strides_4d(key)
+            sv_b, sv_h, sv_l = _canonical_strides_4d(value)
+            sb_b, sb_h, sb_l = _canonical_strides_4d(position_bias)
+            sdq_b, sdq_l, sdq_h = _canonical_strides_4d(dq_fp32)
+            sdk_b, sdk_l, sdk_h = _canonical_strides_4d(dk)
+            sdv_b, sdv_l, sdv_h = _canonical_strides_4d(dv)
+            sdb_b, sdb_h, sdb_l = _canonical_strides_4d(dbias)
 
             _inkling2_attn_bwd_kv_kernel[(num_kv_blocks, batch * kv_heads)](
                 query,
@@ -827,33 +862,33 @@ class _FusedInkling2AttentionFn(torch.autograd.Function):
                 length,
                 extent,
                 num_kv_blocks,
-                query.stride(0),
-                query.stride(1),
-                query.stride(2),
-                key.stride(0),
-                key.stride(1),
-                key.stride(2),
-                value.stride(0),
-                value.stride(1),
-                value.stride(2),
-                position_bias.stride(0),
-                position_bias.stride(1),
-                position_bias.stride(2),
-                grad_out.stride(0),
-                grad_out.stride(1),
-                grad_out.stride(2),
-                dq_fp32.stride(0),
-                dq_fp32.stride(1),
-                dq_fp32.stride(2),
-                dk.stride(0),
-                dk.stride(1),
-                dk.stride(2),
-                dv.stride(0),
-                dv.stride(1),
-                dv.stride(2),
-                dbias.stride(0),
-                dbias.stride(1),
-                dbias.stride(2),
+                sq_b,
+                sq_h,
+                sq_l,
+                sk_b,
+                sk_h,
+                sk_l,
+                sv_b,
+                sv_h,
+                sv_l,
+                sb_b,
+                sb_h,
+                sb_l,
+                sdo_b,
+                sdo_l,
+                sdo_h,
+                sdq_b,
+                sdq_l,
+                sdq_h,
+                sdk_b,
+                sdk_l,
+                sdk_h,
+                sdv_b,
+                sdv_l,
+                sdv_h,
+                sdb_b,
+                sdb_h,
+                sdb_l,
                 scale,
                 scale_log2,
                 D=head_dim,

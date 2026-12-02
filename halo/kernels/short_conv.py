@@ -19,6 +19,7 @@ MAX_FUSED_CONV_KERNEL_SIZE = 16
 _MAX_GRID_DIM_X = 2**31 - 1
 _MAX_GRID_DIM_YZ = 65535
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_ALIGNED_BLOCK_C = 128
 
 # Isolation modes inside the Triton kernels.
 _ISO_NONE = 0
@@ -29,6 +30,503 @@ _ISO_SEQ_IDX = 2
 def short_conv_kernel_enabled() -> bool:
     """Whether Inkling 2's static and dynamic short convolutions use the fused streaming Triton kernels on CUDA."""
     return env_flag("HALO_SHORT_CONV_KERNEL", default=True)
+
+
+def _ensure_contiguous_aligned(tensor: torch.Tensor) -> torch.Tensor:
+    t = tensor.resolve_neg() if tensor.is_neg() else tensor
+    if not t.is_contiguous():
+        t = t.contiguous()
+    if t.numel() > 0 and (t.data_ptr() % 16) != 0:
+        t = t.clone(memory_format=torch.contiguous_format)
+    return t
+
+
+def _is_aligned_3d(tensor: torch.Tensor, batch: int, seq_len: int, hidden_size: int) -> bool:
+    return (
+        (hidden_size % _ALIGNED_BLOCK_C) == 0
+        and (tensor.data_ptr() % 16) == 0
+        and (batch == 1 or (tensor.stride(0) % 16) == 0)
+        and (seq_len == 1 or (tensor.stride(1) % 16) == 0)
+        and tensor.stride(2) == 1
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "B",
+        "S",
+        "stride_wk",
+        "stride_wc",
+        "stride_db",
+        "stride_dt",
+        "stride_dh",
+        "stride_dk",
+        "stride_mb",
+        "stride_mt",
+        "stride_ib",
+        "stride_it",
+    ]
+)
+def _short_conv_fwd_aligned_kernel(
+    x_ptr,
+    w_ptr,
+    dyn_ptr,
+    mask_ptr,
+    iso_ptr,
+    y_ptr,
+    B,
+    S,
+    H: tl.int64,
+    inv_scale,
+    stride_xb: tl.int64,
+    stride_xt: tl.int64,
+    stride_wk: tl.int64,
+    stride_wc: tl.int64,
+    stride_db: tl.int64,
+    stride_dt: tl.int64,
+    stride_dh: tl.int64,
+    stride_dk: tl.int64,
+    stride_mb: tl.int64,
+    stride_mt: tl.int64,
+    stride_ib: tl.int64,
+    stride_it: tl.int64,
+    stride_yb: tl.int64,
+    stride_yt: tl.int64,
+    K: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HAS_DYNAMIC: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    ISOLATION_MODE: tl.constexpr,
+    WEIGHT_REVERSED: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Exact-C 16-aligned vectorized static/dynamic short-conv forward (H % BLOCK_C == 0)."""
+    pid_bt = tl.program_id(0)
+    pid_c = tl.program_id(1)
+
+    num_t_blocks = tl.cdiv(S, BLOCK_T)
+    b = pid_bt // num_t_blocks
+    t_block = pid_bt - b * num_t_blocks
+
+    b_i64 = b.to(tl.int64)
+    t_i64 = t_block.to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
+    c_i64 = pid_c.to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+    t_mask = t_i64 < S
+
+    x_base = x_ptr + b_i64 * stride_xb
+    x_cur = tl.load(
+        x_base + t_i64[:, None] * stride_xt + c_i64[None, :],
+        mask=t_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+
+    if ISOLATION_MODE == 1:
+        pos_t = tl.load(iso_ptr + b_i64 * stride_ib + t_i64 * stride_it, mask=t_mask, other=0)
+    elif ISOLATION_MODE == 2:
+        seq_t = tl.load(iso_ptr + b_i64 * stride_ib + t_i64 * stride_it, mask=t_mask, other=0)
+
+    if HAS_DYNAMIC:
+        h_i64 = c_i64 // HEAD_DIM
+        dyn_base = dyn_ptr + b_i64 * stride_db + t_i64[:, None] * stride_dt + h_i64[None, :] * stride_dh
+
+    acc = tl.zeros([BLOCK_T, BLOCK_C], dtype=tl.float32)
+    for step_i in tl.static_range(0, K):
+        lag = (K - 1 - step_i) if WEIGHT_REVERSED else step_i
+        src_t = t_i64 - lag
+        in_bounds = t_mask & (src_t >= 0)
+        src_t_safe = tl.maximum(src_t, 0)
+
+        if ISOLATION_MODE == 1:
+            tap_ok = in_bounds if WEIGHT_REVERSED and lag == 0 else in_bounds & (pos_t >= lag)
+        elif ISOLATION_MODE == 2:
+            src_seq = tl.load(iso_ptr + b_i64 * stride_ib + src_t_safe * stride_it, mask=in_bounds, other=-1)
+            tap_ok = in_bounds & (src_seq == seq_t)
+        else:
+            tap_ok = in_bounds
+
+        if lag == 0:
+            x_src = x_cur
+        else:
+            x_src = tl.load(
+                x_base + src_t_safe[:, None] * stride_xt + c_i64[None, :],
+                mask=tap_ok[:, None],
+                other=0.0,
+            ).to(tl.float32)
+
+        if HAS_MASK:
+            m_src = tl.load(
+                mask_ptr + b_i64 * stride_mb + src_t_safe * stride_mt,
+                mask=tap_ok,
+                other=0.0,
+            ).to(tl.float32)
+            x_src = x_src * m_src[:, None]
+        elif lag == 0:
+            x_src = tl.where(tap_ok[:, None], x_src, 0.0)
+
+        w_idx = (K - 1 - lag) if WEIGHT_REVERSED else lag
+        w_s = tl.load(w_ptr + w_idx * stride_wk + c_i64 * stride_wc).to(tl.float32)
+        if HAS_DYNAMIC:
+            w_d = tl.load(dyn_base + lag * stride_dk, mask=tap_ok[:, None], other=0.0).to(tl.float32)
+            w_eff = w_s[None, :] + w_d
+        else:
+            w_eff = w_s[None, :]
+
+        acc += tl.where(tap_ok[:, None], x_src * w_eff, 0.0)
+
+    out = (acc + x_cur) * inv_scale
+    tl.store(
+        y_ptr + b_i64 * stride_yb + t_i64[:, None] * stride_yt + c_i64[None, :],
+        out.to(y_ptr.dtype.element_ty),
+        mask=t_mask[:, None],
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "B",
+        "S",
+        "stride_wk",
+        "stride_wc",
+        "stride_db",
+        "stride_dt",
+        "stride_dh",
+        "stride_dk",
+        "stride_mb",
+        "stride_mt",
+        "stride_ib",
+        "stride_it",
+    ]
+)
+def _short_conv_bwd_dx_aligned_kernel(
+    dy_ptr,
+    w_ptr,
+    dyn_ptr,
+    mask_ptr,
+    iso_ptr,
+    dx_ptr,
+    B,
+    S,
+    H: tl.int64,
+    inv_scale,
+    stride_dyb: tl.int64,
+    stride_dyt: tl.int64,
+    stride_wk: tl.int64,
+    stride_wc: tl.int64,
+    stride_db: tl.int64,
+    stride_dt: tl.int64,
+    stride_dh: tl.int64,
+    stride_dk: tl.int64,
+    stride_mb: tl.int64,
+    stride_mt: tl.int64,
+    stride_ib: tl.int64,
+    stride_it: tl.int64,
+    stride_dxb: tl.int64,
+    stride_dxt: tl.int64,
+    K: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HAS_DYNAMIC: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    ISOLATION_MODE: tl.constexpr,
+    WEIGHT_REVERSED: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Exact-C 16-aligned vectorized static/dynamic short-conv dx backward (H % BLOCK_C == 0)."""
+    pid_bt = tl.program_id(0)
+    pid_c = tl.program_id(1)
+
+    num_t_blocks = tl.cdiv(S, BLOCK_T)
+    b = pid_bt // num_t_blocks
+    t_block = pid_bt - b * num_t_blocks
+
+    b_i64 = b.to(tl.int64)
+    s_i64 = t_block.to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
+    c_i64 = pid_c.to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+    s_mask = s_i64 < S
+
+    dy_base = dy_ptr + b_i64 * stride_dyb
+    dy_cur_scaled = (
+        tl.load(
+            dy_base + s_i64[:, None] * stride_dyt + c_i64[None, :],
+            mask=s_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        * inv_scale
+    )
+
+    if ISOLATION_MODE == 2:
+        seq_s = tl.load(iso_ptr + b_i64 * stride_ib + s_i64 * stride_it, mask=s_mask, other=0)
+
+    if HAS_DYNAMIC:
+        h_i64 = c_i64 // HEAD_DIM
+        dyn_b_base = dyn_ptr + b_i64 * stride_db + h_i64[None, :] * stride_dh
+
+    d_ctx = tl.zeros([BLOCK_T, BLOCK_C], dtype=tl.float32)
+    for lag in tl.static_range(0, K):
+        dst_t = s_i64 + lag
+        in_bounds = s_mask & (dst_t < S)
+        dst_t_safe = tl.minimum(dst_t, S - 1)
+
+        if ISOLATION_MODE == 1:
+            if WEIGHT_REVERSED and lag == 0:
+                tap_ok = in_bounds
+            else:
+                pos_dst = tl.load(iso_ptr + b_i64 * stride_ib + dst_t_safe * stride_it, mask=in_bounds, other=-1)
+                tap_ok = in_bounds & (pos_dst >= lag)
+        elif ISOLATION_MODE == 2:
+            seq_dst = tl.load(iso_ptr + b_i64 * stride_ib + dst_t_safe * stride_it, mask=in_bounds, other=-1)
+            tap_ok = in_bounds & (seq_dst == seq_s)
+        else:
+            tap_ok = in_bounds
+
+        if lag == 0:
+            dy_dst = tl.where(tap_ok[:, None], dy_cur_scaled, 0.0)
+        else:
+            dy_dst = (
+                tl.load(
+                    dy_base + dst_t_safe[:, None] * stride_dyt + c_i64[None, :],
+                    mask=tap_ok[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                * inv_scale
+            )
+
+        w_idx = (K - 1 - lag) if WEIGHT_REVERSED else lag
+        w_s = tl.load(w_ptr + w_idx * stride_wk + c_i64 * stride_wc).to(tl.float32)
+        if HAS_DYNAMIC:
+            w_d = tl.load(
+                dyn_b_base + dst_t_safe[:, None] * stride_dt + lag * stride_dk,
+                mask=tap_ok[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            w_eff = w_s[None, :] + w_d
+        else:
+            w_eff = w_s[None, :]
+
+        d_ctx += tl.where(tap_ok[:, None], dy_dst * w_eff, 0.0)
+
+    if HAS_MASK:
+        m_s = tl.load(mask_ptr + b_i64 * stride_mb + s_i64 * stride_mt, mask=s_mask, other=0.0).to(tl.float32)
+        d_ctx = d_ctx * m_s[:, None]
+
+    dx = dy_cur_scaled + d_ctx
+    tl.store(
+        dx_ptr + b_i64 * stride_dxb + s_i64[:, None] * stride_dxt + c_i64[None, :],
+        dx.to(dx_ptr.dtype.element_ty),
+        mask=s_mask[:, None],
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "B",
+        "S",
+        "stride_mb",
+        "stride_mt",
+        "stride_ib",
+        "stride_it",
+        "stride_ddb",
+        "stride_ddt",
+        "stride_ddh",
+        "stride_ddk",
+    ]
+)
+def _short_conv_bwd_ddyn_aligned_kernel(
+    dy_ptr,
+    x_ptr,
+    mask_ptr,
+    iso_ptr,
+    ddyn_ptr,
+    B,
+    S,
+    inv_scale,
+    stride_dyb: tl.int64,
+    stride_dyt: tl.int64,
+    stride_xb: tl.int64,
+    stride_xt: tl.int64,
+    stride_mb: tl.int64,
+    stride_mt: tl.int64,
+    stride_ib: tl.int64,
+    stride_it: tl.int64,
+    stride_ddb: tl.int64,
+    stride_ddt: tl.int64,
+    stride_ddh: tl.int64,
+    stride_ddk: tl.int64,
+    K: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    ISOLATION_MODE: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    EXACT_D: tl.constexpr,
+):
+    """16-aligned vectorized dynamic-weight backward for short-conv."""
+    pid_bt = tl.program_id(0)
+    h = tl.program_id(1)
+
+    num_t_blocks = tl.cdiv(S, BLOCK_T)
+    b = pid_bt // num_t_blocks
+    t_block = pid_bt - b * num_t_blocks
+
+    b_i64 = b.to(tl.int64)
+    t_i64 = t_block.to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
+    t_mask = t_i64 < S
+    h_i64 = h.to(tl.int64)
+
+    if ISOLATION_MODE == 1:
+        pos_t = tl.load(iso_ptr + b_i64 * stride_ib + t_i64 * stride_it, mask=t_mask, other=0)
+    elif ISOLATION_MODE == 2:
+        seq_t = tl.load(iso_ptr + b_i64 * stride_ib + t_i64 * stride_it, mask=t_mask, other=0)
+
+    dy_base = dy_ptr + b_i64 * stride_dyb + t_i64[:, None] * stride_dyt
+    x_base = x_ptr + b_i64 * stride_xb
+    ddyn_base = ddyn_ptr + b_i64 * stride_ddb + t_i64 * stride_ddt + h_i64 * stride_ddh
+
+    for lag in tl.static_range(0, K):
+        src_t = t_i64 - lag
+        in_bounds = t_mask & (src_t >= 0)
+        src_t_safe = tl.maximum(src_t, 0)
+
+        if ISOLATION_MODE == 1:
+            tap_ok = in_bounds & (pos_t >= lag)
+        elif ISOLATION_MODE == 2:
+            src_seq = tl.load(iso_ptr + b_i64 * stride_ib + src_t_safe * stride_it, mask=in_bounds, other=-1)
+            tap_ok = in_bounds & (src_seq == seq_t)
+        else:
+            tap_ok = in_bounds
+
+        if HAS_MASK:
+            m_src = tl.load(
+                mask_ptr + b_i64 * stride_mb + src_t_safe * stride_mt,
+                mask=tap_ok,
+                other=0.0,
+            ).to(tl.float32)
+
+        acc = tl.zeros([BLOCK_T], dtype=tl.float32)
+        for d_start in range(0, HEAD_DIM, BLOCK_D):
+            d_offs = d_start + tl.arange(0, BLOCK_D)
+            c_i64 = h_i64 * HEAD_DIM + d_offs.to(tl.int64)
+            if EXACT_D:
+                dy_tile = tl.load(dy_base + c_i64[None, :], mask=tap_ok[:, None], other=0.0).to(tl.float32)
+                x_tile = tl.load(
+                    x_base + src_t_safe[:, None] * stride_xt + c_i64[None, :], mask=tap_ok[:, None], other=0.0
+                ).to(tl.float32)
+            else:
+                d_mask = d_offs < HEAD_DIM
+                dy_tile = tl.load(dy_base + c_i64[None, :], mask=tap_ok[:, None] & d_mask[None, :], other=0.0).to(
+                    tl.float32
+                )
+                x_tile = tl.load(
+                    x_base + src_t_safe[:, None] * stride_xt + c_i64[None, :],
+                    mask=tap_ok[:, None] & d_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+            if HAS_MASK:
+                # Apply mask to source context BEFORE multiplying by dy to prevent Inf * 0 -> NaN.
+                x_tile = x_tile * m_src[:, None]
+            acc += tl.sum((dy_tile * inv_scale) * x_tile, axis=1)
+
+        acc = tl.where(tap_ok, acc, 0.0)
+        tl.store(ddyn_base + lag * stride_ddk, acc.to(ddyn_ptr.dtype.element_ty), mask=t_mask)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "B",
+        "S",
+        "num_t_blocks_per_b",
+        "total_tiles",
+        "num_chunks",
+        "stride_mb",
+        "stride_mt",
+        "stride_ib",
+        "stride_it",
+    ]
+)
+def _short_conv_bwd_dw_aligned_kernel(
+    dy_ptr,
+    x_ptr,
+    mask_ptr,
+    iso_ptr,
+    partial_dw_ptr,
+    B,
+    S,
+    H: tl.int64,
+    num_t_blocks_per_b,
+    total_tiles,
+    num_chunks,
+    inv_scale,
+    stride_dyb: tl.int64,
+    stride_dyt: tl.int64,
+    stride_xb: tl.int64,
+    stride_xt: tl.int64,
+    stride_mb: tl.int64,
+    stride_mt: tl.int64,
+    stride_ib: tl.int64,
+    stride_it: tl.int64,
+    stride_p_chunk: tl.int64,
+    stride_p_k: tl.int64,
+    HAS_MASK: tl.constexpr,
+    ISOLATION_MODE: tl.constexpr,
+    WEIGHT_REVERSED: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Exact-C 16-aligned vectorized static-weight partial reduction for short-conv."""
+    pid_chunk = tl.program_id(0).to(tl.int64)
+    pid_c = tl.program_id(1).to(tl.int64)
+    lag = tl.program_id(2).to(tl.int64)
+
+    c_i64 = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+    acc = tl.zeros([BLOCK_C], dtype=tl.float32)
+    tile_id = pid_chunk
+    zero_i64 = tl.zeros((), dtype=tl.int64)
+    num_t_blocks_i64 = zero_i64 + num_t_blocks_per_b
+    total_tiles_i64 = zero_i64 + total_tiles
+    num_chunks_i64 = zero_i64 + num_chunks
+    while tile_id < total_tiles_i64:
+        b_i64 = tile_id // num_t_blocks_i64
+        t_block = tile_id - b_i64 * num_t_blocks_i64
+        t_i64 = t_block * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
+        t_mask = t_i64 < S
+        src_t = t_i64 - lag
+        in_bounds = t_mask & (src_t >= 0)
+        src_t_safe = tl.maximum(src_t, 0)
+
+        if ISOLATION_MODE == 1:
+            pos_t = tl.load(iso_ptr + b_i64 * stride_ib + t_i64 * stride_it, mask=in_bounds, other=-1)
+            tap_ok = in_bounds & ((lag == 0) | (pos_t >= lag)) if WEIGHT_REVERSED else in_bounds & (pos_t >= lag)
+        elif ISOLATION_MODE == 2:
+            seq_t = tl.load(iso_ptr + b_i64 * stride_ib + t_i64 * stride_it, mask=in_bounds, other=0)
+            src_seq = tl.load(iso_ptr + b_i64 * stride_ib + src_t_safe * stride_it, mask=in_bounds, other=-1)
+            tap_ok = in_bounds & (src_seq == seq_t)
+        else:
+            tap_ok = in_bounds
+
+        dy_tile = tl.load(
+            dy_ptr + b_i64 * stride_dyb + t_i64[:, None] * stride_dyt + c_i64[None, :],
+            mask=tap_ok[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        x_tile = tl.load(
+            x_ptr + b_i64 * stride_xb + src_t_safe[:, None] * stride_xt + c_i64[None, :],
+            mask=tap_ok[:, None],
+            other=0.0,
+        ).to(tl.float32)
+
+        if HAS_MASK:
+            m_src = tl.load(
+                mask_ptr + b_i64 * stride_mb + src_t_safe * stride_mt,
+                mask=tap_ok,
+                other=0.0,
+            ).to(tl.float32)
+            x_tile = x_tile * m_src[:, None]
+
+        acc += tl.sum((dy_tile * inv_scale) * x_tile, axis=0)
+        tile_id = tile_id + num_chunks_i64
+
+    tl.store(partial_dw_ptr + pid_chunk * stride_p_chunk + lag * stride_p_k + c_i64, acc)
 
 
 @triton.jit(
@@ -43,6 +541,7 @@ def short_conv_kernel_enabled() -> bool:
         "stride_db",
         "stride_dt",
         "stride_dh",
+        "stride_dk",
         "stride_mb",
         "stride_mt",
         "stride_ib",
@@ -60,24 +559,24 @@ def _short_conv_fwd_kernel(
     y_ptr,
     B,
     S,
-    H,
+    H: tl.int64,
     inv_scale,
-    stride_xb,
-    stride_xt,
-    stride_xc,
-    stride_wk,
-    stride_wc,
-    stride_db,
-    stride_dt,
-    stride_dh,
-    stride_dk,
-    stride_mb,
-    stride_mt,
-    stride_ib,
-    stride_it,
-    stride_yb,
-    stride_yt,
-    stride_yc,
+    stride_xb: tl.int64,
+    stride_xt: tl.int64,
+    stride_xc: tl.int64,
+    stride_wk: tl.int64,
+    stride_wc: tl.int64,
+    stride_db: tl.int64,
+    stride_dt: tl.int64,
+    stride_dh: tl.int64,
+    stride_dk: tl.int64,
+    stride_mb: tl.int64,
+    stride_mt: tl.int64,
+    stride_ib: tl.int64,
+    stride_it: tl.int64,
+    stride_yb: tl.int64,
+    stride_yt: tl.int64,
+    stride_yc: tl.int64,
     K: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     HAS_DYNAMIC: tl.constexpr,
@@ -185,6 +684,7 @@ def _short_conv_fwd_kernel(
         "stride_db",
         "stride_dt",
         "stride_dh",
+        "stride_dk",
         "stride_mb",
         "stride_mt",
         "stride_ib",
@@ -202,24 +702,24 @@ def _short_conv_bwd_dx_kernel(
     dx_ptr,
     B,
     S,
-    H,
+    H: tl.int64,
     inv_scale,
-    stride_dyb,
-    stride_dyt,
-    stride_dyc,
-    stride_wk,
-    stride_wc,
-    stride_db,
-    stride_dt,
-    stride_dh,
-    stride_dk,
-    stride_mb,
-    stride_mt,
-    stride_ib,
-    stride_it,
-    stride_dxb,
-    stride_dxt,
-    stride_dxc,
+    stride_dyb: tl.int64,
+    stride_dyt: tl.int64,
+    stride_dyc: tl.int64,
+    stride_wk: tl.int64,
+    stride_wc: tl.int64,
+    stride_db: tl.int64,
+    stride_dt: tl.int64,
+    stride_dh: tl.int64,
+    stride_dk: tl.int64,
+    stride_mb: tl.int64,
+    stride_mt: tl.int64,
+    stride_ib: tl.int64,
+    stride_it: tl.int64,
+    stride_dxb: tl.int64,
+    stride_dxt: tl.int64,
+    stride_dxc: tl.int64,
     K: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     HAS_DYNAMIC: tl.constexpr,
@@ -243,11 +743,14 @@ def _short_conv_bwd_dx_kernel(
     c_mask = c_i64 < H
 
     dy_base = dy_ptr + b_i64 * stride_dyb
-    dy_cur = tl.load(
-        dy_base + s_i64[:, None] * stride_dyt + c_i64[None, :] * stride_dyc,
-        mask=s_mask[:, None] & c_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
+    dy_cur_scaled = (
+        tl.load(
+            dy_base + s_i64[:, None] * stride_dyt + c_i64[None, :] * stride_dyc,
+            mask=s_mask[:, None] & c_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        * inv_scale
+    )
 
     if ISOLATION_MODE == 2:
         seq_s = tl.load(iso_ptr + b_i64 * stride_ib + s_i64 * stride_it, mask=s_mask, other=0)
@@ -275,13 +778,16 @@ def _short_conv_bwd_dx_kernel(
             tap_ok = in_bounds
 
         if lag == 0:
-            dy_dst = tl.where(tap_ok[:, None], dy_cur, 0.0)
+            dy_dst = tl.where(tap_ok[:, None], dy_cur_scaled, 0.0)
         else:
-            dy_dst = tl.load(
-                dy_base + dst_t_safe[:, None] * stride_dyt + c_i64[None, :] * stride_dyc,
-                mask=tap_ok[:, None] & c_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
+            dy_dst = (
+                tl.load(
+                    dy_base + dst_t_safe[:, None] * stride_dyt + c_i64[None, :] * stride_dyc,
+                    mask=tap_ok[:, None] & c_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                * inv_scale
+            )
 
         w_idx = (K - 1 - lag) if WEIGHT_REVERSED else lag
         w_s = tl.load(w_ptr + w_idx * stride_wk + c_i64 * stride_wc, mask=c_mask, other=0.0).to(tl.float32)
@@ -301,7 +807,7 @@ def _short_conv_bwd_dx_kernel(
         m_s = tl.load(mask_ptr + b_i64 * stride_mb + s_i64 * stride_mt, mask=s_mask, other=0.0).to(tl.float32)
         d_ctx = d_ctx * m_s[:, None]
 
-    dx = (dy_cur + d_ctx) * inv_scale
+    dx = dy_cur_scaled + d_ctx
     tl.store(
         dx_ptr + b_i64 * stride_dxb + s_i64[:, None] * stride_dxt + c_i64[None, :] * stride_dxc,
         dx.to(dx_ptr.dtype.element_ty),
@@ -324,6 +830,7 @@ def _short_conv_bwd_dx_kernel(
         "stride_ddb",
         "stride_ddt",
         "stride_ddh",
+        "stride_ddk",
     ]
 )
 def _short_conv_bwd_ddyn_kernel(
@@ -335,20 +842,20 @@ def _short_conv_bwd_ddyn_kernel(
     B,
     S,
     inv_scale,
-    stride_dyb,
-    stride_dyt,
-    stride_dyc,
-    stride_xb,
-    stride_xt,
-    stride_xc,
-    stride_mb,
-    stride_mt,
-    stride_ib,
-    stride_it,
-    stride_ddb,
-    stride_ddt,
-    stride_ddh,
-    stride_ddk,
+    stride_dyb: tl.int64,
+    stride_dyt: tl.int64,
+    stride_dyc: tl.int64,
+    stride_xb: tl.int64,
+    stride_xt: tl.int64,
+    stride_xc: tl.int64,
+    stride_mb: tl.int64,
+    stride_mt: tl.int64,
+    stride_ib: tl.int64,
+    stride_it: tl.int64,
+    stride_ddb: tl.int64,
+    stride_ddt: tl.int64,
+    stride_ddh: tl.int64,
+    stride_ddk: tl.int64,
     K: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     HAS_MASK: tl.constexpr,
@@ -449,24 +956,24 @@ def _short_conv_bwd_dw_kernel(
     partial_dw_ptr,
     B,
     S,
-    H,
+    H: tl.int64,
     num_t_blocks_per_b,
     total_tiles,
     num_chunks,
     inv_scale,
-    stride_dyb,
-    stride_dyt,
-    stride_dyc,
-    stride_xb,
-    stride_xt,
-    stride_xc,
-    stride_mb,
-    stride_mt,
-    stride_ib,
-    stride_it,
-    stride_p_chunk,
-    stride_p_k,
-    stride_p_c,
+    stride_dyb: tl.int64,
+    stride_dyt: tl.int64,
+    stride_dyc: tl.int64,
+    stride_xb: tl.int64,
+    stride_xt: tl.int64,
+    stride_xc: tl.int64,
+    stride_mb: tl.int64,
+    stride_mt: tl.int64,
+    stride_ib: tl.int64,
+    stride_it: tl.int64,
+    stride_p_chunk: tl.int64,
+    stride_p_k: tl.int64,
+    stride_p_c: tl.int64,
     HAS_MASK: tl.constexpr,
     ISOLATION_MODE: tl.constexpr,
     WEIGHT_REVERSED: tl.constexpr,
@@ -611,10 +1118,33 @@ def _prepare_isolation(
 ) -> tuple[int, torch.Tensor, int, int]:
     # Preserve full 64-bit integer width so large IDs/positions (>= 2^31) never wrap when compared.
     if document_positions is not None:
-        iso = document_positions.to(device=device, dtype=torch.int64).expand(batch, seq_len).contiguous()
-        return _ISO_POSITIONS, iso, iso.stride(0), iso.stride(1)
+        if (
+            document_positions.device == device
+            and document_positions.dtype is torch.int64
+            and not document_positions.is_neg()
+            and (document_positions.data_ptr() % 16) == 0
+            and (
+                document_positions.is_contiguous()
+                or (document_positions.stride(0) == 0 and document_positions.stride(1) == 1)
+            )
+        ):
+            iso = document_positions
+        else:
+            iso = _ensure_contiguous_aligned(document_positions.to(device=device, dtype=torch.int64))
+        # Broadcast [1, S] or zero-batch-stride expanded positions via stride_ib=0 without allocating a copy.
+        stride_ib = 0 if iso.shape[0] == 1 else iso.stride(0)
+        return _ISO_POSITIONS, iso, stride_ib, iso.stride(1)
     if seq_idx is not None:
-        iso = seq_idx.to(device=device, dtype=torch.int64).contiguous()
+        if (
+            seq_idx.device == device
+            and seq_idx.dtype is torch.int64
+            and not seq_idx.is_neg()
+            and seq_idx.is_contiguous()
+            and (seq_idx.data_ptr() % 16) == 0
+        ):
+            iso = seq_idx
+        else:
+            iso = _ensure_contiguous_aligned(seq_idx.to(device=device, dtype=torch.int64))
         return _ISO_SEQ_IDX, iso, iso.stride(0), iso.stride(1)
     return _ISO_NONE, placeholder, 0, 0
 
@@ -624,7 +1154,16 @@ def _prepare_mask(
 ) -> tuple[bool, torch.Tensor, int, int]:
     if conv_mask is None:
         return False, placeholder, 0, 0
-    mask_t = conv_mask.resolve_neg().to(device=device, dtype=torch.float32).contiguous()
+    if (
+        conv_mask.device == device
+        and conv_mask.dtype is torch.float32
+        and not conv_mask.is_neg()
+        and conv_mask.is_contiguous()
+        and (conv_mask.data_ptr() % 16) == 0
+    ):
+        mask_t = conv_mask
+    else:
+        mask_t = _ensure_contiguous_aligned(conv_mask.to(device=device, dtype=torch.float32))
     return True, mask_t, mask_t.stride(0), mask_t.stride(1)
 
 
@@ -718,6 +1257,9 @@ def _can_launch_triton_short_conv(
     return batch * num_t_blocks <= _MAX_GRID_DIM_X and num_c_blocks <= _MAX_GRID_DIM_YZ
 
 
+can_use_fused_short_conv = _can_launch_triton_short_conv
+
+
 class _FusedShortConvFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -749,13 +1291,13 @@ class _FusedShortConvFn(torch.autograd.Function):
             if has_dynamic and dynamic_weights.is_inference():
                 dynamic_weights = dynamic_weights.clone()
 
-        x = hidden_states.resolve_neg().contiguous()
-        w = weight.resolve_neg().contiguous()
+        x = _ensure_contiguous_aligned(hidden_states)
+        w = _ensure_contiguous_aligned(weight)
         # Normalize static weight strides as (stride_wk, stride_wc) for [H, K] reversed or [K, H] layouts.
         stride_wk, stride_wc = (w.stride(1), w.stride(0)) if weight_reversed else (w.stride(0), w.stride(1))
 
         if has_dynamic:
-            dyn = dynamic_weights.resolve_neg().contiguous()
+            dyn = _ensure_contiguous_aligned(dynamic_weights)
             stride_db, stride_dt, stride_dh, stride_dk = dyn.stride()
         else:
             dyn = x
@@ -772,49 +1314,95 @@ class _FusedShortConvFn(torch.autograd.Function):
                 iso_t = iso_t.clone()
 
         y = torch.empty_like(x)
-        block_t = 16
-        block_c = 64
-        num_t_blocks = (seq_len + block_t - 1) // block_t
-        grid = (batch * num_t_blocks, (hidden_size + block_c - 1) // block_c)
+        use_aligned = _is_aligned_3d(x, batch, seq_len, hidden_size) and _is_aligned_3d(y, batch, seq_len, hidden_size)
 
         with torch.cuda.device(device):
-            _short_conv_fwd_kernel[grid](
-                x,
-                w,
-                dyn,
-                mask_t,
-                iso_t,
-                y,
-                batch,
-                seq_len,
-                hidden_size,
-                inv_scale,
-                x.stride(0),
-                x.stride(1),
-                x.stride(2),
-                stride_wk,
-                stride_wc,
-                stride_db,
-                stride_dt,
-                stride_dh,
-                stride_dk,
-                stride_mb,
-                stride_mt,
-                stride_ib,
-                stride_it,
-                y.stride(0),
-                y.stride(1),
-                y.stride(2),
-                K=kernel_size,
-                HEAD_DIM=head_dim,
-                HAS_DYNAMIC=has_dynamic,
-                HAS_MASK=has_mask,
-                ISOLATION_MODE=iso_mode,
-                WEIGHT_REVERSED=weight_reversed,
-                BLOCK_T=block_t,
-                BLOCK_C=block_c,
-                num_warps=4,
-            )
+            if use_aligned:
+                block_t = 16 if has_dynamic else 32
+                block_c = _ALIGNED_BLOCK_C
+                num_t_blocks = (seq_len + block_t - 1) // block_t
+                grid = (batch * num_t_blocks, hidden_size // block_c)
+                stride_xb = x.stride(0) if batch > 1 else 0
+                stride_xt = x.stride(1) if seq_len > 1 else 0
+                stride_yb = y.stride(0) if batch > 1 else 0
+                stride_yt = y.stride(1) if seq_len > 1 else 0
+                _short_conv_fwd_aligned_kernel[grid](
+                    x,
+                    w,
+                    dyn,
+                    mask_t,
+                    iso_t,
+                    y,
+                    batch,
+                    seq_len,
+                    hidden_size,
+                    inv_scale,
+                    stride_xb,
+                    stride_xt,
+                    stride_wk,
+                    stride_wc,
+                    stride_db,
+                    stride_dt,
+                    stride_dh,
+                    stride_dk,
+                    stride_mb,
+                    stride_mt,
+                    stride_ib,
+                    stride_it,
+                    stride_yb,
+                    stride_yt,
+                    K=kernel_size,
+                    HEAD_DIM=head_dim,
+                    HAS_DYNAMIC=has_dynamic,
+                    HAS_MASK=has_mask,
+                    ISOLATION_MODE=iso_mode,
+                    WEIGHT_REVERSED=weight_reversed,
+                    BLOCK_T=block_t,
+                    BLOCK_C=block_c,
+                    num_warps=4,
+                )
+            else:
+                block_t = 16
+                block_c = 64
+                num_t_blocks = (seq_len + block_t - 1) // block_t
+                grid = (batch * num_t_blocks, (hidden_size + block_c - 1) // block_c)
+                _short_conv_fwd_kernel[grid](
+                    x,
+                    w,
+                    dyn,
+                    mask_t,
+                    iso_t,
+                    y,
+                    batch,
+                    seq_len,
+                    hidden_size,
+                    inv_scale,
+                    x.stride(0),
+                    x.stride(1),
+                    x.stride(2),
+                    stride_wk,
+                    stride_wc,
+                    stride_db,
+                    stride_dt,
+                    stride_dh,
+                    stride_dk,
+                    stride_mb,
+                    stride_mt,
+                    stride_ib,
+                    stride_it,
+                    y.stride(0),
+                    y.stride(1),
+                    y.stride(2),
+                    K=kernel_size,
+                    HEAD_DIM=head_dim,
+                    HAS_DYNAMIC=has_dynamic,
+                    HAS_MASK=has_mask,
+                    ISOLATION_MODE=iso_mode,
+                    WEIGHT_REVERSED=weight_reversed,
+                    BLOCK_T=block_t,
+                    BLOCK_C=block_c,
+                    num_warps=4,
+                )
 
         ctx.save_for_backward(
             x if (ctx.needs_input_grad[1] or (has_dynamic and ctx.needs_input_grad[2])) else None,
@@ -868,7 +1456,7 @@ class _FusedShortConvFn(torch.autograd.Function):
         need_w_grad = ctx.needs_input_grad[1]
         need_dyn_grad = has_dynamic and ctx.needs_input_grad[2]
 
-        dy = grad_output.resolve_neg().contiguous()
+        dy = _ensure_contiguous_aligned(grad_output)
         if mask_t is None:
             mask_arg = dy
             stride_mb = stride_mt = 0
@@ -880,12 +1468,8 @@ class _FusedShortConvFn(torch.autograd.Function):
             stride_ib = stride_it = 0
         else:
             iso_arg = iso_t
-            stride_ib, stride_it = iso_t.stride(0), iso_t.stride(1)
-
-        block_t = 16
-        block_c = 64
-        num_t_blocks = (seq_len + block_t - 1) // block_t
-        num_c_blocks = (hidden_size + block_c - 1) // block_c
+            stride_ib = 0 if (iso_mode == _ISO_POSITIONS and iso_t.shape[0] == 1) else iso_t.stride(0)
+            stride_it = iso_t.stride(1)
 
         dx = None
         dw = None
@@ -905,116 +1489,249 @@ class _FusedShortConvFn(torch.autograd.Function):
                     dyn_arg = dy
                     stride_db = stride_dt = stride_dh = stride_dk = 0
 
-                _short_conv_bwd_dx_kernel[(batch * num_t_blocks, num_c_blocks)](
-                    dy,
-                    w,
-                    dyn_arg,
-                    mask_arg,
-                    iso_arg,
-                    dx,
-                    batch,
-                    seq_len,
-                    hidden_size,
-                    inv_scale,
-                    dy.stride(0),
-                    dy.stride(1),
-                    dy.stride(2),
-                    stride_wk,
-                    stride_wc,
-                    stride_db,
-                    stride_dt,
-                    stride_dh,
-                    stride_dk,
-                    stride_mb,
-                    stride_mt,
-                    stride_ib,
-                    stride_it,
-                    dx.stride(0),
-                    dx.stride(1),
-                    dx.stride(2),
-                    K=kernel_size,
-                    HEAD_DIM=head_dim,
-                    HAS_DYNAMIC=has_dynamic,
-                    HAS_MASK=has_mask,
-                    ISOLATION_MODE=iso_mode,
-                    WEIGHT_REVERSED=weight_reversed,
-                    BLOCK_T=block_t,
-                    BLOCK_C=block_c,
-                    num_warps=4,
-                )
+                if _is_aligned_3d(dy, batch, seq_len, hidden_size) and _is_aligned_3d(dx, batch, seq_len, hidden_size):
+                    block_t = 16 if has_dynamic else 32
+                    block_c = _ALIGNED_BLOCK_C
+                    num_t_blocks = (seq_len + block_t - 1) // block_t
+                    stride_dyb = dy.stride(0) if batch > 1 else 0
+                    stride_dyt = dy.stride(1) if seq_len > 1 else 0
+                    stride_dxb = dx.stride(0) if batch > 1 else 0
+                    stride_dxt = dx.stride(1) if seq_len > 1 else 0
+                    _short_conv_bwd_dx_aligned_kernel[(batch * num_t_blocks, hidden_size // block_c)](
+                        dy,
+                        w,
+                        dyn_arg,
+                        mask_arg,
+                        iso_arg,
+                        dx,
+                        batch,
+                        seq_len,
+                        hidden_size,
+                        inv_scale,
+                        stride_dyb,
+                        stride_dyt,
+                        stride_wk,
+                        stride_wc,
+                        stride_db,
+                        stride_dt,
+                        stride_dh,
+                        stride_dk,
+                        stride_mb,
+                        stride_mt,
+                        stride_ib,
+                        stride_it,
+                        stride_dxb,
+                        stride_dxt,
+                        K=kernel_size,
+                        HEAD_DIM=head_dim,
+                        HAS_DYNAMIC=has_dynamic,
+                        HAS_MASK=has_mask,
+                        ISOLATION_MODE=iso_mode,
+                        WEIGHT_REVERSED=weight_reversed,
+                        BLOCK_T=block_t,
+                        BLOCK_C=block_c,
+                        num_warps=4,
+                    )
+                else:
+                    block_t, block_c = 16, 64
+                    num_t_blocks = (seq_len + block_t - 1) // block_t
+                    num_c_blocks = (hidden_size + block_c - 1) // block_c
+                    _short_conv_bwd_dx_kernel[(batch * num_t_blocks, num_c_blocks)](
+                        dy,
+                        w,
+                        dyn_arg,
+                        mask_arg,
+                        iso_arg,
+                        dx,
+                        batch,
+                        seq_len,
+                        hidden_size,
+                        inv_scale,
+                        dy.stride(0),
+                        dy.stride(1),
+                        dy.stride(2),
+                        stride_wk,
+                        stride_wc,
+                        stride_db,
+                        stride_dt,
+                        stride_dh,
+                        stride_dk,
+                        stride_mb,
+                        stride_mt,
+                        stride_ib,
+                        stride_it,
+                        dx.stride(0),
+                        dx.stride(1),
+                        dx.stride(2),
+                        K=kernel_size,
+                        HEAD_DIM=head_dim,
+                        HAS_DYNAMIC=has_dynamic,
+                        HAS_MASK=has_mask,
+                        ISOLATION_MODE=iso_mode,
+                        WEIGHT_REVERSED=weight_reversed,
+                        BLOCK_T=block_t,
+                        BLOCK_C=block_c,
+                        num_warps=4,
+                    )
 
             if need_dyn_grad:
                 ddyn = torch.empty((batch, seq_len, num_heads, kernel_size), device=device, dtype=dyn_dtype)
+                block_t = 16
+                num_t_blocks = (seq_len + block_t - 1) // block_t
                 block_d = max(16, min(128, triton.next_power_of_2(head_dim)))
-                _short_conv_bwd_ddyn_kernel[(batch * num_t_blocks, num_heads)](
-                    dy,
-                    x,
-                    mask_arg,
-                    iso_arg,
-                    ddyn,
-                    batch,
-                    seq_len,
-                    inv_scale,
-                    dy.stride(0),
-                    dy.stride(1),
-                    dy.stride(2),
-                    x.stride(0),
-                    x.stride(1),
-                    x.stride(2),
-                    stride_mb,
-                    stride_mt,
-                    stride_ib,
-                    stride_it,
-                    ddyn.stride(0),
-                    ddyn.stride(1),
-                    ddyn.stride(2),
-                    ddyn.stride(3),
-                    K=kernel_size,
-                    HEAD_DIM=head_dim,
-                    HAS_MASK=has_mask,
-                    ISOLATION_MODE=iso_mode,
-                    BLOCK_T=block_t,
-                    BLOCK_D=block_d,
-                    num_warps=4,
-                )
+                if _is_aligned_3d(dy, batch, seq_len, hidden_size) and _is_aligned_3d(x, batch, seq_len, hidden_size):
+                    stride_dyb = dy.stride(0) if batch > 1 else 0
+                    stride_dyt = dy.stride(1) if seq_len > 1 else 0
+                    stride_xb = x.stride(0) if batch > 1 else 0
+                    stride_xt = x.stride(1) if seq_len > 1 else 0
+                    _short_conv_bwd_ddyn_aligned_kernel[(batch * num_t_blocks, num_heads)](
+                        dy,
+                        x,
+                        mask_arg,
+                        iso_arg,
+                        ddyn,
+                        batch,
+                        seq_len,
+                        inv_scale,
+                        stride_dyb,
+                        stride_dyt,
+                        stride_xb,
+                        stride_xt,
+                        stride_mb,
+                        stride_mt,
+                        stride_ib,
+                        stride_it,
+                        ddyn.stride(0),
+                        ddyn.stride(1),
+                        ddyn.stride(2),
+                        ddyn.stride(3),
+                        K=kernel_size,
+                        HEAD_DIM=head_dim,
+                        HAS_MASK=has_mask,
+                        ISOLATION_MODE=iso_mode,
+                        BLOCK_T=block_t,
+                        BLOCK_D=block_d,
+                        EXACT_D=(head_dim % block_d) == 0,
+                        num_warps=4,
+                    )
+                else:
+                    _short_conv_bwd_ddyn_kernel[(batch * num_t_blocks, num_heads)](
+                        dy,
+                        x,
+                        mask_arg,
+                        iso_arg,
+                        ddyn,
+                        batch,
+                        seq_len,
+                        inv_scale,
+                        dy.stride(0),
+                        dy.stride(1),
+                        dy.stride(2),
+                        x.stride(0),
+                        x.stride(1),
+                        x.stride(2),
+                        stride_mb,
+                        stride_mt,
+                        stride_ib,
+                        stride_it,
+                        ddyn.stride(0),
+                        ddyn.stride(1),
+                        ddyn.stride(2),
+                        ddyn.stride(3),
+                        K=kernel_size,
+                        HEAD_DIM=head_dim,
+                        HAS_MASK=has_mask,
+                        ISOLATION_MODE=iso_mode,
+                        BLOCK_T=block_t,
+                        BLOCK_D=block_d,
+                        num_warps=4,
+                    )
 
             if need_w_grad:
-                total_tiles = batch * num_t_blocks
-                num_chunks = min(total_tiles, 128)
-                partial_dw = torch.empty((num_chunks, kernel_size, hidden_size), device=device, dtype=torch.float32)
-                _short_conv_bwd_dw_kernel[(num_chunks, num_c_blocks, kernel_size)](
-                    dy,
-                    x,
-                    mask_arg,
-                    iso_arg,
-                    partial_dw,
-                    batch,
-                    seq_len,
-                    hidden_size,
-                    num_t_blocks,
-                    total_tiles,
-                    num_chunks,
-                    inv_scale,
-                    dy.stride(0),
-                    dy.stride(1),
-                    dy.stride(2),
-                    x.stride(0),
-                    x.stride(1),
-                    x.stride(2),
-                    stride_mb,
-                    stride_mt,
-                    stride_ib,
-                    stride_it,
-                    partial_dw.stride(0),
-                    partial_dw.stride(1),
-                    partial_dw.stride(2),
-                    HAS_MASK=has_mask,
-                    ISOLATION_MODE=iso_mode,
-                    WEIGHT_REVERSED=weight_reversed,
-                    BLOCK_T=block_t,
-                    BLOCK_C=block_c,
-                    num_warps=4,
-                )
+                if _is_aligned_3d(dy, batch, seq_len, hidden_size) and _is_aligned_3d(x, batch, seq_len, hidden_size):
+                    block_t, block_c = 32, _ALIGNED_BLOCK_C
+                    num_t_blocks = (seq_len + block_t - 1) // block_t
+                    total_tiles = batch * num_t_blocks
+                    num_chunks = min(total_tiles, 128)
+                    partial_dw = torch.empty(
+                        (num_chunks, kernel_size, hidden_size), device=device, dtype=torch.float32
+                    )
+                    stride_dyb = dy.stride(0) if batch > 1 else 0
+                    stride_dyt = dy.stride(1) if seq_len > 1 else 0
+                    stride_xb = x.stride(0) if batch > 1 else 0
+                    stride_xt = x.stride(1) if seq_len > 1 else 0
+                    _short_conv_bwd_dw_aligned_kernel[(num_chunks, hidden_size // block_c, kernel_size)](
+                        dy,
+                        x,
+                        mask_arg,
+                        iso_arg,
+                        partial_dw,
+                        batch,
+                        seq_len,
+                        hidden_size,
+                        num_t_blocks,
+                        total_tiles,
+                        num_chunks,
+                        inv_scale,
+                        stride_dyb,
+                        stride_dyt,
+                        stride_xb,
+                        stride_xt,
+                        stride_mb,
+                        stride_mt,
+                        stride_ib,
+                        stride_it,
+                        partial_dw.stride(0),
+                        partial_dw.stride(1),
+                        HAS_MASK=has_mask,
+                        ISOLATION_MODE=iso_mode,
+                        WEIGHT_REVERSED=weight_reversed,
+                        BLOCK_T=block_t,
+                        BLOCK_C=block_c,
+                        num_warps=4,
+                    )
+                else:
+                    block_t, block_c = 16, 64
+                    num_t_blocks = (seq_len + block_t - 1) // block_t
+                    num_c_blocks = (hidden_size + block_c - 1) // block_c
+                    total_tiles = batch * num_t_blocks
+                    num_chunks = min(total_tiles, 128)
+                    partial_dw = torch.empty(
+                        (num_chunks, kernel_size, hidden_size), device=device, dtype=torch.float32
+                    )
+                    _short_conv_bwd_dw_kernel[(num_chunks, num_c_blocks, kernel_size)](
+                        dy,
+                        x,
+                        mask_arg,
+                        iso_arg,
+                        partial_dw,
+                        batch,
+                        seq_len,
+                        hidden_size,
+                        num_t_blocks,
+                        total_tiles,
+                        num_chunks,
+                        inv_scale,
+                        dy.stride(0),
+                        dy.stride(1),
+                        dy.stride(2),
+                        x.stride(0),
+                        x.stride(1),
+                        x.stride(2),
+                        stride_mb,
+                        stride_mt,
+                        stride_ib,
+                        stride_it,
+                        partial_dw.stride(0),
+                        partial_dw.stride(1),
+                        partial_dw.stride(2),
+                        HAS_MASK=has_mask,
+                        ISOLATION_MODE=iso_mode,
+                        WEIGHT_REVERSED=weight_reversed,
+                        BLOCK_T=block_t,
+                        BLOCK_C=block_c,
+                        num_warps=4,
+                    )
                 dw_kh = partial_dw.sum(dim=0)
                 dw = dw_kh.flip(0).transpose(0, 1).contiguous().to(w_dtype) if weight_reversed else dw_kh.to(w_dtype)
 

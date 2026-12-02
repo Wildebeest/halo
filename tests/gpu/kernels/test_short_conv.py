@@ -479,6 +479,19 @@ def check_speed_and_memory() -> None:
 
 
 def check_warmup() -> None:
+    all_kernels = (
+        sc._short_conv_fwd_aligned_kernel,
+        sc._short_conv_bwd_dx_aligned_kernel,
+        sc._short_conv_bwd_ddyn_aligned_kernel,
+        sc._short_conv_bwd_dw_aligned_kernel,
+        sc._short_conv_fwd_kernel,
+        sc._short_conv_bwd_dx_kernel,
+        sc._short_conv_bwd_ddyn_kernel,
+        sc._short_conv_bwd_dw_kernel,
+    )
+    dev_idx = torch.cuda.current_device()
+    for k in all_kernels:
+        k.device_caches.clear()
     warm_short_conv_kernels(
         [
             (False, 4, 2304, 1, torch.bfloat16, torch.bfloat16, torch.bfloat16, False),
@@ -486,7 +499,77 @@ def check_warmup() -> None:
         ],
         device=torch.device(DEV),
     )
-    assert len(sc._short_conv_fwd_kernel.device_caches) > 0
+    before = tuple(set(k.device_caches[dev_idx][0].keys()) for k in all_kernels)
+    assert all(len(s) > 0 for s in before[:4]), (
+        f"aligned warmup compiled zero binaries: {[len(s) for s in before[:4]]}"
+    )
+
+    # Sweep diverse shapes, broadcast pos_ids with restarts, S=1 transposed view, +1 offset, and 1<<32 batch stride.
+    w_stat = torch.randn(2304, 4, device=DEV, dtype=torch.bfloat16)
+    w_dyn = torch.randn(4, 1024, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    for b, s in ((1, 33), (4, 129), (1, 1024)):
+        xs = torch.randn(b, s, 2304, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+        pos_bcast = torch.arange(s, device=DEV, dtype=torch.int64).unsqueeze(0)
+        sc.fused_static_short_conv(xs, w_stat, document_positions=pos_bcast).float().sum().backward()
+
+        xd = torch.randn(b, s, 1024, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+        dyn = torch.randn(b, s, 8, 4, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+        w_dyn.grad = None
+        sc.fused_dynamic_short_conv(xd, w_dyn, dyn, document_positions=pos_bcast).float().sum().backward()
+
+    # Verify broadcast [1, S] document_positions with restarts matches explicit [B, S] copy on y, dx, dw, ddyn.
+    pos_restart = torch.cat([torch.arange(12, device=DEV), torch.arange(21, device=DEV)]).unsqueeze(0)
+    pos_full = pos_restart.expand(3, 33).contiguous()
+    xd1 = torch.randn(3, 33, 1024, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    xd2 = xd1.detach().clone().requires_grad_(True)
+    dyn1 = torch.randn(3, 33, 8, 4, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    dyn2 = dyn1.detach().clone().requires_grad_(True)
+    wd1 = w_dyn.detach().clone().requires_grad_(True)
+    wd2 = w_dyn.detach().clone().requires_grad_(True)
+    grad_probe = torch.randn(3, 33, 1024, device=DEV, dtype=torch.bfloat16)
+    y1 = sc.fused_dynamic_short_conv(xd1, wd1, dyn1, document_positions=pos_restart)
+    (y1.float() * grad_probe.float()).sum().backward()
+    y2 = sc.fused_dynamic_short_conv(xd2, wd2, dyn2, document_positions=pos_full)
+    (y2.float() * grad_probe.float()).sum().backward()
+    torch.testing.assert_close(y1, y2, rtol=0, atol=0)
+    torch.testing.assert_close(xd1.grad, xd2.grad, rtol=0, atol=0)
+    torch.testing.assert_close(wd1.grad, wd2.grad, rtol=0, atol=0)
+    torch.testing.assert_close(dyn1.grad, dyn2.grad, rtol=0, atol=0)
+
+    # S=1 transposed contiguous view (stride(1) == 1) must stay on the aligned path without compiling generic kernels.
+    x_s1 = torch.randn(2, 2304, 1, device=DEV, dtype=torch.bfloat16).transpose(1, 2)
+    assert x_s1.is_contiguous() and x_s1.stride(1) == 1
+    x_s1 = x_s1.detach().requires_grad_(True)
+    dy_s1 = torch.randn(2, 2304, 1, device=DEV, dtype=torch.bfloat16).transpose(1, 2)
+    sc.fused_static_short_conv(x_s1, w_stat).backward(dy_s1)
+
+    # True contiguous +1-offset misaligned slice and 1<<32 singleton batch stride must preserve all 8 JIT key sets.
+    storage = torch.randn(2 * 17 * 2304 + 1, device=DEV, dtype=torch.bfloat16)
+    x_mis = storage[1:].view(2, 17, 2304)
+    assert x_mis.is_contiguous() and (x_mis.data_ptr() % 16) != 0
+    x_mis = x_mis.detach().requires_grad_(True)
+    sc.fused_static_short_conv(x_mis, w_stat).float().sum().backward()
+    x_big = (
+        torch.randn(1, 17, 2304, device=DEV, dtype=torch.bfloat16)
+        .as_strided((1, 17, 2304), (1 << 32, 2304, 1))
+        .detach()
+        .requires_grad_(True)
+    )
+    sc.fused_static_short_conv(x_big, w_stat).float().sum().backward()
+
+    after = tuple(set(k.device_caches[dev_idx][0].keys()) for k in all_kernels)
+    assert after == before, (
+        f"short-conv JIT cache grew after warmup: {[len(s) for s in before]} -> {[len(s) for s in after]}"
+    )
+    log(f"  short-conv JIT stable (aligned+generic): {tuple(len(s) for s in after)}")
+
+    # High-magnitude FP32 dx must scale before adding so 2**127 does not overflow prematurely.
+    x_ov = torch.zeros(1, 4, 128, device=DEV, dtype=torch.float32, requires_grad=True)
+    w_ov = torch.zeros(128, 4, device=DEV, dtype=torch.float32)
+    w_ov[:, 3] = 1.0  # unit current-tap weight (WEIGHT_REVERSED)
+    y_ov = sc.fused_static_short_conv(x_ov, w_ov)
+    y_ov.backward(torch.full_like(y_ov, float(2**127)))
+    assert torch.isfinite(x_ov.grad).all(), "high-magnitude FP32 short-conv dx overflowed"
 
 
 @gpu_test_main(exact_world_size=1, prefix="short_conv", partial_state=False)

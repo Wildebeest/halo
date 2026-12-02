@@ -139,10 +139,13 @@ def check_warmup_jit_stability() -> None:
         (4, 256, 1024, True, False, 1024, torch.bfloat16),
         (1, 512, 1024, False, False, None, torch.bfloat16),
     ]:
-        # Include a misaligned +1-element storage offset view on one case to confirm alignment normalization.
+        # Include a misaligned +1-element storage offset view and an aligned-base odd-pitch view (pitch 129).
         if L == 17:
             q_raw = torch.randn(B * L * 24 * 128 + 1, device=DEV, dtype=torch.bfloat16)[1:]
             q = q_raw.view(B, L, 24, 128).transpose(1, 2).detach().requires_grad_(True)
+        elif L == 128:
+            q_odd = torch.randn(B, 24, L, 129, device=DEV, dtype=torch.bfloat16)[..., :128]
+            q = q_odd.detach().requires_grad_(True)
         else:
             q = torch.randn(B, L, 24, 128, device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
         k = torch.randn(B, L, 8, 128, device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)

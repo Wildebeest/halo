@@ -27,7 +27,6 @@ from halo.kernels.inkling2_attention import (
     warm_inkling2_attention_kernels,
 )
 from halo.kernels.l2_clip import (
-    can_use_fused_unweighted_rms_norm,
     fused_l2_clip,
     fused_sigmoid_mul,
     fused_unweighted_rms_norm,
@@ -42,7 +41,7 @@ from halo.kernels.message_gate import (
     warm_message_gate_kernels,
 )
 from halo.kernels.short_conv import (
-    _can_launch_triton_short_conv as _can_launch_short_conv_kernel,
+    can_use_fused_short_conv as _can_launch_short_conv_kernel,
 )
 from halo.kernels.short_conv import (
     fused_dynamic_short_conv,
@@ -116,12 +115,7 @@ def _has_no_module_hooks(mod: nn.Module) -> bool:
 
 def _unweighted_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """Fused Triton unweighted RMSNorm on CUDA; exact upstream FP32 fallback elsewhere."""
-    if can_use_fused_unweighted_rms_norm(hidden_states):
-        return fused_unweighted_rms_norm(hidden_states, eps=self.eps)
-    input_dtype = hidden_states.dtype
-    hidden_states = hidden_states.float()
-    hidden_states = hidden_states * torch.rsqrt(hidden_states.square().mean(-1, keepdim=True) + self.eps)
-    return hidden_states.to(input_dtype)
+    return fused_unweighted_rms_norm(hidden_states, eps=self.eps)
 
 
 def _l2_clip_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -877,9 +871,16 @@ def _warm_inkling2_l2_clip(model: nn.Module) -> None:
         return
     default_device = torch.device(f"cuda:{torch.cuda.current_device()}")
     has_clip = False
+    has_fp32_norm_site = False
     act_dtypes: set[torch.dtype] = set()
     scale_dtypes: set[torch.dtype] = set()
+    fast_dims: set[int] = {16, 128}
     devices: set[torch.device] = set()
+    cfg = getattr(model, "config", None)
+    for attr in ("head_dim", "hidden_size"):
+        val = getattr(cfg, attr, None)
+        if isinstance(val, int) and val > 0:
+            fast_dims.add(val)
     for module in model.modules():
         if isinstance(module, (nn.Embedding, nn.Linear)):
             w = getattr(module, "weight", None)
@@ -887,11 +888,15 @@ def _warm_inkling2_l2_clip(model: nn.Module) -> None:
                 act_dtypes.add(w.dtype)
                 if w.is_cuda:
                     devices.add(w.device)
+        elif isinstance(module, (*_RESIDUAL_CLASSES, inkling2_loop_modeling.Inkling2LoopMessageGate)):
+            has_fp32_norm_site = True
         elif isinstance(module, _CLIP_NORM_CLASSES):
             has_clip = True
             sc = getattr(module, "scale", None)
             if isinstance(sc, torch.Tensor) and sc.dtype in (torch.bfloat16, torch.float16, torch.float32):
                 scale_dtypes.add(sc.dtype)
+                if sc.ndim >= 1:
+                    fast_dims.add(int(sc.shape[-1]))
                 if sc.is_cuda:
                     devices.add(sc.device)
     if not has_clip:
@@ -902,11 +907,14 @@ def _warm_inkling2_l2_clip(model: nn.Module) -> None:
         act_dtypes.add(torch.bfloat16)
     if not scale_dtypes:
         scale_dtypes.update(act_dtypes)
+    norm_dtypes = tuple(sorted(act_dtypes | ({torch.float32} if has_fp32_norm_site else set()), key=str))
     for dev in devices:
         warm_l2_clip_kernels(
             device=dev,
             dtypes=tuple(sorted(act_dtypes, key=str)),
             scale_dtypes=tuple(sorted(scale_dtypes, key=str)),
+            fast_dims=tuple(sorted(fast_dims)),
+            norm_dtypes=norm_dtypes,
         )
 
 

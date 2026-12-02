@@ -16,6 +16,9 @@ from halo.env import env_flag
 _BLOCK_H = 512
 # Maximum number of queries handled by the Triton path (Inkling 2 uses Q in {1, 3, 4}).
 MAX_FUSED_QUERIES = 8
+# Maximum K_total fused into one backward-prep CTA (covers Mini K<=5 and Small K<=9 with one binary per Q).
+_MAX_FUSED_BWD_PREP_K = 16
+_BWD_PREP_ROWS = 16
 # Rows of (tokens * blocks) materialized per chunk when computing grad_queries for full fine-tuning (~72 MiB at H=4608).
 _QUERY_GRAD_CHUNK_ROWS = 4096
 # CUDA grid dimension limits: gridDim.x < 2^31, gridDim.y/z <= 65535.
@@ -35,12 +38,16 @@ def _q_pad(num_queries: int) -> int:
 
 def _flatten_zero_copy(tensor: torch.Tensor, n_tokens: int, tail_shape: tuple[int, ...]) -> torch.Tensor:
     """Flatten leading dims into ``n_tokens`` without copying when strides allow (e.g. Mini's block slice view)."""
+    t = tensor.resolve_neg() if tensor.is_neg() else tensor
     try:
-        flat = tensor.view(n_tokens, *tail_shape)
+        flat = t.view(n_tokens, *tail_shape)
     except RuntimeError:
-        flat = tensor.reshape(n_tokens, *tail_shape)
-    if flat.numel() > 0 and flat.stride(-1) != 1:
-        flat = flat.contiguous()
+        flat = t.reshape(n_tokens, *tail_shape)
+    if flat.numel() > 0:
+        if flat.stride(-1) != 1:
+            flat = flat.contiguous()
+        if (flat.data_ptr() % 16) != 0:
+            flat = flat.clone(memory_format=torch.contiguous_format)
     return flat
 
 
@@ -198,6 +205,45 @@ def _attn_res_bwd_dots_kernel(
         dots += tl.sum(dy * x[None, :], axis=1)
 
     tl.store(dw_ptr + (t * k_total + k) * NUM_QUERIES + q_offs, dots * inv_rms, mask=q_mask)
+
+
+@triton.jit(do_not_specialize=["n_tokens", "k_total", "hidden_size"])
+def _attn_res_bwd_prep_kernel(
+    weights_ptr,
+    dw_ptr,
+    scores_ptr,
+    dscores_ptr,
+    c_ptr,
+    n_tokens,
+    k_total,
+    hidden_size: tl.int64,
+    NUM_QUERIES: tl.constexpr,
+    Q_PAD: tl.constexpr,
+    K_PAD: tl.constexpr,
+    ROWS_PER_BLOCK: tl.constexpr,
+):
+    """Per token tile: fuse softmax Jacobian d_scores and RMSNorm scalar c_coeff in FP32."""
+    t_offs = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK + tl.arange(0, ROWS_PER_BLOCK).to(tl.int64)
+    t_mask = t_offs < n_tokens
+    k_offs = tl.arange(0, K_PAD).to(tl.int64)
+    k_mask = k_offs < k_total
+    q_offs = tl.arange(0, Q_PAD).to(tl.int64)
+    q_mask = q_offs < NUM_QUERIES
+
+    k_tot64 = tl.zeros((), dtype=tl.int64) + k_total
+    base = (t_offs[:, None, None] * k_tot64 + k_offs[None, :, None]) * NUM_QUERIES + q_offs[None, None, :]
+    m3 = t_mask[:, None, None] & k_mask[None, :, None] & q_mask[None, None, :]
+    w = tl.load(weights_ptr + base, mask=m3, other=0.0).to(tl.float32)
+    dw = tl.load(dw_ptr + base, mask=m3, other=0.0).to(tl.float32)
+    sc = tl.load(scores_ptr + base, mask=m3, other=0.0).to(tl.float32)
+
+    p = w * dw
+    z = tl.sum(p, axis=1)
+    ds = w * (dw - z[:, None, :])
+    tl.store(dscores_ptr + base, ds, mask=m3)
+
+    c = (tl.sum(p, axis=2) + tl.sum(ds * sc, axis=2)) / hidden_size
+    tl.store(c_ptr + t_offs[:, None] * k_tot64 + k_offs[None, :], c, mask=t_mask[:, None] & k_mask[None, :])
 
 
 @triton.jit(
@@ -397,7 +443,18 @@ class _FusedAttentionResidual(torch.autograd.Function):
         # Keep strided block/partial views zero-copy as long as the inner hidden dim is contiguous!
         block_v = block_3d if (k_prev == 0 or block_3d.stride(-1) == 1) else block_3d.contiguous()
         partial_v = partial_2d if partial_2d.stride(-1) == 1 else partial_2d.contiguous()
-        queries_c = queries_2d.float().contiguous()
+        if (
+            queries_2d.dtype is torch.float32
+            and not queries_2d.is_neg()
+            and queries_2d.is_contiguous()
+            and (queries_2d.data_ptr() % 16) == 0
+        ):
+            queries_c = queries_2d
+        else:
+            q_resolved = queries_2d.resolve_neg() if queries_2d.is_neg() else queries_2d
+            queries_c = q_resolved.float().contiguous()
+            if queries_c.numel() > 0 and (queries_c.data_ptr() % 16) != 0:
+                queries_c = queries_c.clone(memory_format=torch.contiguous_format)
 
         use_triton = (
             block_v.is_cuda
@@ -478,7 +535,18 @@ class _FusedAttentionResidual(torch.autograd.Function):
         needs_partial = ctx.needs_input_grad[1]
         needs_queries = ctx.needs_input_grad[2]
 
-        grad_out_f32 = grad_out.float().contiguous()
+        if (
+            grad_out.dtype is torch.float32
+            and not grad_out.is_neg()
+            and grad_out.is_contiguous()
+            and (grad_out.data_ptr() % 16) == 0
+        ):
+            grad_out_f32 = grad_out
+        else:
+            g_resolved = grad_out.resolve_neg() if grad_out.is_neg() else grad_out
+            grad_out_f32 = g_resolved.float().contiguous()
+            if grad_out_f32.numel() > 0 and (grad_out_f32.data_ptr() % 16) != 0:
+                grad_out_f32 = grad_out_f32.clone(memory_format=torch.contiguous_format)
         use_triton = (
             block_v.is_cuda
             and partial_v.is_cuda
@@ -512,11 +580,32 @@ class _FusedAttentionResidual(torch.autograd.Function):
                         Q_PAD=q_pad,
                         BLOCK_H=_BLOCK_H,
                     )
-                    dot_w_dw = (weights * d_w).sum(dim=1, keepdim=True)
-                    d_scores = (weights * (d_w - dot_w_dw)).contiguous()
-                    c_coeff = (
-                        ((weights * d_w).sum(dim=-1) + (d_scores * scores).sum(dim=-1)) / hidden_size
-                    ).contiguous()
+                    if k_total <= _MAX_FUSED_BWD_PREP_K:
+                        weights_c = weights if weights.is_contiguous() else weights.contiguous()
+                        scores_c = scores if scores.is_contiguous() else scores.contiguous()
+                        d_scores = torch.empty((n_tokens, k_total, num_queries), device=device, dtype=torch.float32)
+                        c_coeff = torch.empty((n_tokens, k_total), device=device, dtype=torch.float32)
+                        _attn_res_bwd_prep_kernel[(triton.cdiv(n_tokens, _BWD_PREP_ROWS),)](
+                            weights_c,
+                            d_w,
+                            scores_c,
+                            d_scores,
+                            c_coeff,
+                            n_tokens,
+                            k_total,
+                            hidden_size,
+                            NUM_QUERIES=num_queries,
+                            Q_PAD=q_pad,
+                            K_PAD=_MAX_FUSED_BWD_PREP_K,
+                            ROWS_PER_BLOCK=_BWD_PREP_ROWS,
+                            num_warps=4,
+                        )
+                    else:
+                        dot_w_dw = (weights * d_w).sum(dim=1, keepdim=True)
+                        d_scores = (weights * (d_w - dot_w_dw)).contiguous()
+                        c_coeff = (
+                            ((weights * d_w).sum(dim=-1) + (d_scores * scores).sum(dim=-1)) / hidden_size
+                        ).contiguous()
 
                     grad_block = (
                         torch.empty((n_tokens, k_prev, hidden_size), device=device, dtype=block_v.dtype)

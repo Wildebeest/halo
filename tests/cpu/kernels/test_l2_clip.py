@@ -78,6 +78,20 @@ def test_empty_and_zero_norm_edge_cases():
     assert fused_l2_clip(x_empty, threshold=5.0).shape == (2, 0, 4, 16)
     assert fused_sigmoid_mul(x_empty, x_empty).shape == (2, 0, 4, 16)
 
+    # Scalar (0D) tensor must survive patched UnweightedRMSNorm forward and backward on CPU/eager fallback.
+    apply_inkling2_patches()
+    norm = m_loop.Inkling2LoopUnweightedRMSNorm(eps=1e-6)
+    x_s1 = torch.tensor(3.0, dtype=torch.float32, requires_grad=True)
+    x_s0 = torch.tensor(3.0, dtype=torch.float32, requires_grad=True)
+    with env_pinned("HALO_L2_CLIP_KERNEL", "1"):
+        y_s1 = norm(x_s1)
+        y_s1.backward()
+    with env_pinned("HALO_L2_CLIP_KERNEL", "0"):
+        y_s0 = norm(x_s0)
+        y_s0.backward()
+    torch.testing.assert_close(y_s1, y_s0, rtol=0, atol=0)
+    torch.testing.assert_close(x_s1.grad, x_s0.grad, rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
