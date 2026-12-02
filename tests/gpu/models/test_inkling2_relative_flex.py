@@ -261,7 +261,9 @@ def check_batched_parity_and_speed() -> None:
 
     def run_once(batched_flag: str):
         inputs = {k: v.detach().clone().requires_grad_() for k, v in base.items()}
-        with mock.patch.dict(os.environ, {"HALO_INKLING2_BATCHED_FLEX": batched_flag}):
+        with mock.patch.dict(
+            os.environ, {"HALO_INKLING2_BATCHED_FLEX": batched_flag, "HALO_INKLING2_FUSED_ATTN": "0"}
+        ):
             out, _ = inkling2_relative_flex_attention(
                 layer,
                 inputs["query"],
@@ -292,7 +294,7 @@ def check_batched_parity_and_speed() -> None:
     sinks = base["sinks"].detach().requires_grad_()
 
     def bench(flag: str):
-        with mock.patch.dict(os.environ, {"HALO_INKLING2_BATCHED_FLEX": flag}):
+        with mock.patch.dict(os.environ, {"HALO_INKLING2_BATCHED_FLEX": flag, "HALO_INKLING2_FUSED_ATTN": "0"}):
 
             def step():
                 q.grad = k.grad = v.grad = rel.grad = sinks.grad = None
@@ -347,7 +349,10 @@ def check_batched_zero_recompile() -> None:
         {"input_ids": ids(4, 256), "attention_mask": b4_mask},
         {"input_ids": ids(1, 77)},
     )
-    with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
+    with (
+        mock.patch.dict(os.environ, {"HALO_INKLING2_FUSED_ATTN": "0"}),
+        mock.patch.object(torch._dynamo.config, "error_on_recompile", True),
+    ):
         for row in rows:
             for train in (True, False):
                 model.zero_grad(set_to_none=True)

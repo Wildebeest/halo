@@ -20,6 +20,12 @@ from halo.kernels.attention_residual import (
     fused_attention_residual,
     warm_attention_residual_kernels,
 )
+from halo.kernels.inkling2_attention import (
+    SUPPORTED_FUSED_HEAD_DIMS,
+    ReversedCompactBias,
+    inkling2_fused_attn_enabled,
+    warm_inkling2_attention_kernels,
+)
 from halo.kernels.l2_clip import (
     can_use_fused_unweighted_rms_norm,
     fused_l2_clip,
@@ -44,7 +50,10 @@ from halo.kernels.short_conv import (
     short_conv_kernel_enabled,
     warm_short_conv_kernels,
 )
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.attention.inkling2_relative_flex import (
+    INKLING2_RELATIVE_FLEX,
+    inkling2_batched_flex_enabled,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -405,6 +414,19 @@ def _relative_position_bias_forward(upstream):
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
+        if (
+            getattr(self, "_halo_emit_reversed_compact", False)
+            and relative_states.is_cuda
+            and relative_states.dtype == torch.bfloat16
+            and self.proj.dtype == relative_states.dtype
+            and self.proj.device == relative_states.device
+            and _is_plain_tensor(relative_states)
+            and _is_plain_tensor(self.proj)
+            and not torch.compiler.is_compiling()
+            and not (torch.are_deterministic_algorithms_enabled() and torch.is_grad_enabled())
+            and (relative_states.shape[0] == 1 or inkling2_batched_flex_enabled())
+        ):
+            return ReversedCompactBias(relative_states.transpose(1, 2).contiguous() @ self.proj.flip(-1))
         # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
         return (relative_states @ self.proj).transpose(1, 2)
 
@@ -420,10 +442,22 @@ def _decoder_layer_forward(upstream):
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
         attention = self.self_attn
-        attention.relative_position_bias.emits_compact_logits = (
-            attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
+        emit_compact = attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
+        rpb = attention.relative_position_bias
+        rpb.emits_compact_logits = emit_compact
+        uncached = kwargs.get("cache") is None
+        rpb._halo_emit_reversed_compact = (
+            emit_compact
+            and uncached
+            and inkling2_fused_attn_enabled()
+            and not torch.compiler.is_compiling()
+            and not (torch.are_deterministic_algorithms_enabled() and torch.is_grad_enabled())
+            and attention.head_dim in SUPPORTED_FUSED_HEAD_DIMS
+            and attention.num_heads % attention.num_key_value_heads == 0
+            and not (attention.training and attention.attention_dropout)
+            and _has_no_module_hooks(rpb)
         )
-        positions = kwargs.get("position_ids") if kwargs.get("cache") is None else None
+        positions = kwargs.get("position_ids") if uncached else None
         convolutions = (
             attention.k_proj.sconv,
             attention.v_proj.sconv,
@@ -435,6 +469,7 @@ def _decoder_layer_forward(upstream):
         try:
             return upstream(self, *args, **kwargs)
         finally:
+            rpb._halo_emit_reversed_compact = False
             for convolution in convolutions:
                 convolution.document_positions = None
 
@@ -875,12 +910,41 @@ def _warm_inkling2_l2_clip(model: nn.Module) -> None:
         )
 
 
+def _warm_inkling2_attention(model: nn.Module) -> None:
+    """Compile Inkling 2's fused Triton attention kernels at load time for each active CUDA device."""
+    if not inkling2_fused_attn_enabled() or not torch.cuda.is_available():
+        return
+    default_device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    devices: set[torch.device] = set()
+    for module in model.modules():
+        if (
+            isinstance(
+                module,
+                (
+                    inkling2_modeling.Inkling2SlidingAttention,
+                    inkling2_modeling.Inkling2FullAttention,
+                    inkling2_loop_modeling.Inkling2LoopSlidingAttention,
+                    inkling2_loop_modeling.Inkling2LoopFullAttention,
+                ),
+            )
+            and getattr(module.config, "_attn_implementation", None) == INKLING2_RELATIVE_FLEX
+            and module.head_dim in SUPPORTED_FUSED_HEAD_DIMS
+        ):
+            w = getattr(module.q_proj.linear, "weight", None)
+            dev = w.device if isinstance(w, torch.Tensor) and w.is_cuda else default_device
+            devices.add(dev)
+    for dev in sorted(devices, key=str):
+        # Always warm BF16 (including FSDP2 FP32-master + BF16-compute runs).
+        warm_inkling2_attention_kernels(model, dtype=torch.bfloat16, device=dev)
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     register_kernel_warmup(_warm_inkling2_attention_residual)
     register_kernel_warmup(_warm_inkling2_short_conv)
     register_kernel_warmup(_warm_inkling2_message_gate)
     register_kernel_warmup(_warm_inkling2_l2_clip)
+    register_kernel_warmup(_warm_inkling2_attention)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate

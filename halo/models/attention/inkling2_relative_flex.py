@@ -17,6 +17,11 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
+from halo.kernels.inkling2_attention import (
+    ReversedCompactBias,
+    can_use_fused_inkling2_attention,
+    fused_inkling2_attention,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -300,9 +305,11 @@ def inkling2_relative_flex_attention(
     scaling: float,
     dropout: float = 0.0,
     sliding_window: int | None = None,
-    position_bias: torch.Tensor | None = None,
+    position_bias: torch.Tensor | ReversedCompactBias | None = None,
     sinks: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
+    *,
+    _allow_fused: bool = True,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` the compact
@@ -340,11 +347,13 @@ def inkling2_relative_flex_attention(
             f"{INKLING2_RELATIVE_FLEX} serves Inkling 2's text attention layers, which pass both a relative bias and "
             f"sinks; this call passes one of them."
         )
-    extent = position_bias.shape[-1]
-    if position_bias.shape != (batch, query.shape[1], length, extent):
+    bias_reversed = isinstance(position_bias, ReversedCompactBias)
+    bias_tensor = position_bias.tensor if bias_reversed else position_bias
+    extent = bias_tensor.shape[-1]
+    if bias_tensor.shape != (batch, query.shape[1], length, extent):
         raise ValueError(
             f"{INKLING2_RELATIVE_FLEX} reads the compact [batch, heads, q_len, rel_extent] relative logits, got "
-            f"{tuple(position_bias.shape)}: the relative-logits patch is not active on this layer."
+            f"{tuple(bias_tensor.shape)}: the relative-logits patch is not active on this layer."
         )
     if position_ids is None:
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
@@ -353,6 +362,27 @@ def inkling2_relative_flex_attention(
             f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask of shape {(batch, length)}, "
             f"got shape {tuple(attention_mask.shape)}."
         )
+    if (
+        _allow_fused
+        and (batch == 1 or inkling2_batched_flex_enabled())
+        and can_use_fused_inkling2_attention(query, key, value, bias_tensor, sinks, dropout=dropout)
+    ):
+        return (
+            fused_inkling2_attention(
+                query,
+                key,
+                value,
+                bias_tensor,
+                sinks,
+                scaling=scaling,
+                position_ids=position_ids,
+                padding_mask=attention_mask,
+                sliding_window=sliding_window,
+                bias_reversed=bias_reversed,
+            ),
+            None,
+        )
+    position_bias = bias_tensor.flip(-1) if bias_reversed else bias_tensor
     padding = max(_MIN_ROW_LENGTH - length, 0)
     padded_length = length + padding
     chunk_size = _batch_chunk_size(batch, query.shape[1], padded_length, extent)
@@ -424,8 +454,8 @@ def register_inkling2_relative_flex() -> str:
         ALL_ATTENTION_FUNCTIONS.register(INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention)
         ALL_MASK_ATTENTION_FUNCTIONS.register(INKLING2_RELATIVE_FLEX, inkling2_relative_flex_mask)
         logger.info(
-            f"Registered attention '{INKLING2_RELATIVE_FLEX}': Inkling 2's relative logits and sinks on compiled "
-            "block-sparse FlexAttention."
+            f"Registered attention '{INKLING2_RELATIVE_FLEX}': Inkling 2's relative logits and sinks "
+            "(fused Triton kernel on eligible BF16 CUDA runs, compiled block-sparse FlexAttention fallback)."
         )
     return INKLING2_RELATIVE_FLEX
 
@@ -470,6 +500,7 @@ def _warm_one_call(
             position_bias=zeros(batch, seq, call.heads, call.extent).transpose(1, 2),
             sinks=zeros(batch, call.heads, seq, 1),
             position_ids=position_ids,
+            _allow_fused=False,
         )
         if records_grad:
             out.sum().backward()
