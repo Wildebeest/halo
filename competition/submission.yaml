@@ -32,10 +32,24 @@ partner_tracks:
   - "modal"
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Fused Blackwell Triton kernels and zero-sync chunked softcapped CE for Inkling-2 SFT"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  Eliminates memory-bound kernel launches, logit/activation materialization, and host-sync overhead
+  across Inkling-2 LoRA SFT via seven modular, load-time-warmed Triton and model-layer optimizations:
+  (1) host-sync-free chunked softcapped linear cross-entropy with zero-copy 16-aligned vocab split
+  (halo/kernels/chunked_head_ce.py, halo/model_loading/liger/cross_entropy.py, halo/trainers/sft.py);
+  (2) custom Blackwell-tuned Triton FlashAttention with ReversedCompactBias and fused sinks plus
+  exact batched FlexAttention fallback (halo/kernels/inkling2_attention.py, halo/models/families/inkling2.py);
+  (3) fused packed SoftcappedSwiGLU for MoE experts (halo/kernels/fused_glu.py,
+  halo/distributed/expert_parallel/families/inkling2.py); (4) fused streaming AttentionResidual with
+  fused backward prep and shared normalized block-state reuse (halo/kernels/attention_residual.py);
+  (5) fused 16-aligned static/dynamic ShortConv (halo/kernels/short_conv.py); (6) fused streaming
+  Inkling2LoopMessageGate (halo/kernels/message_gate.py); and (7) multi-row exact-D fused L2Clip,
+  UnweightedRMSNorm, and GatedOutputProjection kernels (halo/kernels/l2_clip.py). Achieves 2.491x
+  geometric mean speedup (up to 3.500x at 1k batch 16), cuts peak VRAM by up to 80.0 GiB, and fits
+  seq 32k batch 1 at 97.6 GiB where the base commit OOMs, with all 7 reference parity checks passing.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -55,11 +69,11 @@ base_commit: "2ffbfc15639dc288163214618e17a2e76d63c1fa"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 1024x16"       # ONE command that reproduces your result
   config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "B200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 3     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -69,18 +83,56 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 3549.2
+  value: 8840.0
+  conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 2.4907 (+149.07%):
+    the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 32k, batch 1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed
+    on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
+    seq 1k, batch 1 53.6/50.8; seq 1k, largest batch that fits (16) 119.1/73.4; seq 2k, batch 1 58.0/52.2; seq 2k, largest
+    batch that fits (12) 154.1/85.5; seq 4k, batch 1 66.7/55.3; seq 4k, largest batch that fits (7) 171.5/91.5; seq 8k, batch
+    1 84.2/61.3; seq 8k, largest batch that fits (3) 154.1/85.5; seq 16k, batch 1 119.1/73.4; seq 16k, largest batch that
+    fits (1) 119.1/73.4; seq 32k, batch 1 -/97.6; seq 32k, largest batch that fits (1) -/97.6. Median seconds from launch
+    to the end of step 1, base/head: seq 1k, batch 1 33.5/30.7; seq 1k, largest batch that fits (16) 39.4/32.1; seq 2k, batch
+    1 33.2/30.8; seq 2k, largest batch that fits (12) 40.7/32.3; seq 4k, batch 1 34.6/30.9; seq 4k, largest batch that fits
+    (7) 43.5/35.0; seq 8k, batch 1 38.3/30.9; seq 8k, largest batch that fits (3) 41.9/32.9; seq 16k, batch 1 39.3/32.8; seq
+    16k, largest batch that fits (1) 39.3/32.8; seq 32k, batch 1 -/35.0; seq 32k, largest batch that fits (1) -/35.0.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 2344.1
+    value: 2925.2
+  - label: seq 1k, largest batch that fits (16)
+    baseline: 3653.7
+    value: 12786.6
+  - label: seq 2k, batch 1
+    baseline: 3393.6
+    value: 5885.1
+  - label: seq 2k, largest batch that fits (12)
+    baseline: 3823.9
+    value: 12264.9
+  - label: seq 4k, batch 1
+    baseline: 3797.5
+    value: 8975.8
+  - label: seq 4k, largest batch that fits (7)
+    baseline: 3928.5
+    value: 11792.9
+  - label: seq 8k, batch 1
+    baseline: 3836.1
+    value: 10260.5
+  - label: seq 8k, largest batch that fits (3)
+    baseline: 3879.6
+    value: 11130.2
+  - label: seq 16k, batch 1
+    baseline: 3621.8
+    value: 10101.3
+  - label: seq 16k, largest batch that fits (1)
+    baseline: 3621.8
+    value: 10101.3
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -93,9 +145,9 @@ optimization:
   category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "It trains on the data of the recipe it derives from (examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml), which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -121,7 +173,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal 1x NVIDIA B200 containers (public.ecr.aws/whitecircle/halo:blackwell-1.3.0) with Modal Volume v2 for PyTorch profiler traces, Triton kernel microbenchmarks, the 9-script GPU test suite, the full 12-point x 3-repeat official compare.py run, and cold-cache reproduce verification."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -156,10 +208,25 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts:
+  - "competition/results/inkling2-mini-sft-lora-1gpu/result.json"
+agents:
+  - {name: "Antigravity", model: "Gemini (Google DeepMind)"}
+  - {name: "Codex CLI", model: "gpt-6.2-astra"}
+notes: >-
+  On seq 32k, batch 1, the base commit OOMs on 1x B200 while this submission fits at 97.6 GiB
+  allocated and trains at 8,954.3 tokens/s/GPU (excluded from the 9-point geometric mean per
+  compare.py rules). All 9 GPU kernel/model test scripts in tests/gpu/manifest.py and 278 CPU tests
+  pass on the benchmarked commit (ed69724fcd804630391aac736980375176a72d06); the final commit only
+  adds result.json and updates competition/submission.yaml and competition/SUBMISSION.md.
+limitations: >-
+  Custom Triton FlashAttention (halo/kernels/inkling2_attention.py) targets BF16 CUDA tensors on
+  SM80+/Blackwell GPUs with head dimensions supported by the kernel and falls back to exact batched
+  FlexAttention on FP32, CPU, or deterministic backward mode. Specialized multi-row L2Clip and
+  UnweightedRMSNorm fast kernels cover D in {16, 32, 64, 128} and 16-aligned ShortConv fast kernels
+  cover C % 16 == 0, falling back to generic fused Triton kernels for other widths. End-to-end
+  4-GPU EP4 training on inkling2-small-sft-lora-ep4 was not benchmarked (only unit-tested at Small
+  kernel shapes on 1x B200), and Hopper (H100/H200) or RTX 6000 PRO speedups were not measured.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
