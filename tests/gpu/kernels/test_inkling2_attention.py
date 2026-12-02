@@ -378,6 +378,25 @@ def _build_tiny_mini_lora(seed: int = 0):
     return model
 
 
+def _freeze_topk_indices(record_list: list[torch.Tensor], replay: bool):
+    """Pin discrete MoE top-k expert indices across arms so BF16 router tie-flips do not mask attention grad parity."""
+    orig = torch.topk
+    call_idx = 0
+
+    def wrapped_topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
+        nonlocal call_idx
+        res = orig(input, k, dim=dim, largest=largest, sorted=sorted, out=out)
+        if not replay:
+            record_list.append(res.indices.detach().clone())
+            return res
+        idx = record_list[call_idx]
+        call_idx += 1
+        vals = input.gather(dim, idx)
+        return torch.return_types.topk((vals, idx))
+
+    return mock.patch("torch.topk", side_effect=wrapped_topk)
+
+
 def check_checkpointed_mini_lora_step() -> None:
     """Decisive 2-step checkpointed Mini LoRA test comparing every adapter grad & weight update with switch on/off."""
     gen = torch.Generator(device=DEV).manual_seed(77)
@@ -393,7 +412,7 @@ def check_checkpointed_mini_lora_step() -> None:
         labels[mask == 0] = -100
         batches.append((ids, mask, labels))
 
-    def run_two_steps(flag: str):
+    def run_two_steps(flag: str, recorded_topk: list[torch.Tensor], replay_topk: bool):
         model = _build_tiny_mini_lora(seed=7)
         model.load_state_dict(init_state, strict=True)
         opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3, weight_decay=0.0)
@@ -413,6 +432,7 @@ def check_checkpointed_mini_lora_step() -> None:
         with (
             mock.patch.dict(os.environ, {"HALO_INKLING2_FUSED_ATTN": flag}),
             mock.patch("halo.models.attention.inkling2_relative_flex.fused_inkling2_attention", side_effect=spy_fused),
+            _freeze_topk_indices(recorded_topk, replay=replay_topk),
         ):
             for ids, mask, labels in batches:
                 opt.zero_grad(set_to_none=True)
@@ -426,8 +446,9 @@ def check_checkpointed_mini_lora_step() -> None:
             params = {n: p.detach().float().clone() for n, p in model.named_parameters() if p.requires_grad}
         return losses, last_grads, params, fused_calls, rev_calls
 
-    losses_on, grads_on, params_on, fused_on, rev_on = run_two_steps("1")
-    losses_off, grads_off, params_off, fused_off, rev_off = run_two_steps("0")
+    recorded: list[torch.Tensor] = []
+    losses_off, grads_off, params_off, fused_off, rev_off = run_two_steps("0", recorded, replay_topk=False)
+    losses_on, grads_on, params_on, fused_on, rev_on = run_two_steps("1", recorded, replay_topk=True)
 
     assert fused_on > 0 and rev_on > 0, f"expected fused reversed path to run, got fused={fused_on}, rev={rev_on}"
     assert fused_off == 0 and rev_off == 0, f"expected kill-switch to bypass fused path, got {fused_off}"
@@ -458,7 +479,7 @@ def check_checkpointed_mini_lora_step() -> None:
         f"worst_param_rel={worst_p:.2e} ({worst_p_name})"
     )
     assert max_loss_diff < 5e-3, f"loss diverged by {max_loss_diff:.2e}"
-    assert worst_g < 5e-2, f"LoRA grad diverged: {worst_g:.2e} on {worst_g_name}"
+    assert worst_g < 2e-2, f"LoRA grad diverged: {worst_g:.2e} on {worst_g_name}"
     assert worst_p < 5e-3, f"LoRA post-step param diverged: {worst_p:.2e} on {worst_p_name}"
 
 
@@ -472,7 +493,7 @@ def check_full_ft_trainable_proj() -> None:
     init_sd = {k: v.detach().clone() for k, v in m0.state_dict().items()}
     ids = torch.randint(3, m0.config.vocab_size, (2, 40), device=DEV)
 
-    def run(flag: str):
+    def run(flag: str, recorded_topk: list[torch.Tensor], replay_topk: bool):
         m = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).to(device=DEV, dtype=torch.bfloat16)
         m.config._attn_implementation = INKLING2_RELATIVE_FLEX
         m.load_state_dict(init_sd, strict=True)
@@ -488,6 +509,7 @@ def check_full_ft_trainable_proj() -> None:
         with (
             mock.patch.dict(os.environ, {"HALO_INKLING2_FUSED_ATTN": flag}),
             mock.patch("halo.models.attention.inkling2_relative_flex.fused_inkling2_attention", side_effect=spy),
+            _freeze_topk_indices(recorded_topk, replay=replay_topk),
         ):
             logits = m(input_ids=ids, use_cache=False).logits
             logits.float().square().mean().backward()
@@ -500,8 +522,9 @@ def check_full_ft_trainable_proj() -> None:
             calls,
         )
 
-    g_on, calls_on = run("1")
-    g_off, calls_off = run("0")
+    recorded: list[torch.Tensor] = []
+    g_off, calls_off = run("0", recorded, replay_topk=False)
+    g_on, calls_on = run("1", recorded, replay_topk=True)
     assert calls_on > 0 and calls_off == 0, f"expected fused calls >0 vs 0, got {calls_on} vs {calls_off}"
     assert len(g_on) > 0
     for k in g_on:
@@ -510,7 +533,7 @@ def check_full_ft_trainable_proj() -> None:
     log(
         f"  Full-FT trainable proj: fused_calls={calls_on}, worst rel grad gap={worst:.2e} across {len(g_on)} proj params"
     )
-    assert worst < 5e-2, f"trainable proj grad diverged: {worst:.2e}"
+    assert worst < 2e-2, f"trainable proj grad diverged: {worst:.2e}"
 
 
 def check_b200_speed_and_memory() -> None:
