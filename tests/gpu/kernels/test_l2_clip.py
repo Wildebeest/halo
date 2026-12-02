@@ -101,6 +101,20 @@ def check_l2_clip_variants_and_boundaries():
                                 lclip.scale.grad.float(), lclip_off.scale.grad.float(), rtol=tol, atol=tol
                             )
 
+    # Unclipped row with huge finite FP32 dy must not produce inf * 0 -> NaN, and NaN input must propagate.
+    with env_pinned("HALO_L2_CLIP_KERNEL", "1"):
+        for edge_dim in (16, 24):
+            x_huge = torch.ones((2, edge_dim), device=DEV, dtype=torch.float32, requires_grad=True)
+            y_huge = lc.fused_l2_clip(x_huge, threshold=10.0)
+            y_huge.backward(torch.full_like(y_huge, float(2**125)))
+            assert torch.isfinite(x_huge.grad).all(), f"unclipped huge dy produced NaN for D={edge_dim}"
+            torch.testing.assert_close(x_huge.grad, torch.full_like(x_huge, float(2**125)))
+
+            x_nan = torch.ones((2, edge_dim), device=DEV, dtype=torch.float32)
+            x_nan[0, 0] = float("nan")
+            y_nan = lc.fused_l2_clip(x_nan, threshold=10.0)
+            assert torch.isnan(y_nan[0]).all() and torch.isfinite(y_nan[1]).all()
+
 
 def check_unweighted_rms_norm_and_gated_output_peft():
     apply_inkling2_patches()
@@ -223,19 +237,6 @@ def check_warmup_and_speed():
             rpb_ref.scale.grad = None
             rpb_ref(x_rpb_frozen, pos_rpb).float().sum().backward()
         torch.testing.assert_close(rpb.scale.grad.float(), rpb_ref.scale.grad.float(), rtol=2e-2, atol=2e-2)
-
-        # Unclipped row with huge finite FP32 dy must not produce inf * 0 -> NaN, and NaN input must propagate.
-        for edge_dim in (16, 24):
-            x_huge = torch.ones((2, edge_dim), device=DEV, dtype=torch.float32, requires_grad=True)
-            y_huge = lc.fused_l2_clip(x_huge, threshold=10.0)
-            y_huge.backward(torch.full_like(y_huge, float(2**125)))
-            assert torch.isfinite(x_huge.grad).all(), f"unclipped huge dy produced NaN for D={edge_dim}"
-            torch.testing.assert_close(x_huge.grad, torch.full_like(x_huge, float(2**125)))
-
-            x_nan = torch.ones((2, edge_dim), device=DEV, dtype=torch.float32)
-            x_nan[0, 0] = float("nan")
-            y_nan = lc.fused_l2_clip(x_nan, threshold=10.0)
-            assert torch.isnan(y_nan[0]).all() and torch.isfinite(y_nan[1]).all()
 
         # True contiguous +1-offset misaligned slice and 1<<32 singleton stride must not grow the JIT cache.
         storage = torch.randn(4 * 16 + 1, device=DEV, dtype=torch.bfloat16, generator=gen)
