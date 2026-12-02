@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import time
 from unittest import mock
@@ -378,23 +379,46 @@ def _build_tiny_mini_lora(seed: int = 0):
     return model
 
 
-def _freeze_topk_indices(record_list: list[torch.Tensor], replay: bool):
-    """Pin discrete MoE top-k expert indices across arms so BF16 router tie-flips do not mask attention grad parity."""
-    orig = torch.topk
-    call_idx = 0
+def _freeze_router_indices(model: torch.nn.Module, record_list: list[torch.Tensor], replay: bool):
+    """Pin discrete MoE top-k expert indices on ``model``'s routers so BF16 tie-flips do not mask attention parity."""
 
-    def wrapped_topk(input, k, dim=-1, largest=True, sorted=True, *, out=None):
-        nonlocal call_idx
-        res = orig(input, k, dim=dim, largest=largest, sorted=sorted, out=out)
-        if not replay:
-            record_list.append(res.indices.detach().clone())
-            return res
-        idx = record_list[call_idx]
-        call_idx += 1
-        vals = input.gather(dim, idx)
-        return torch.return_types.topk((vals, idx))
+    @contextlib.contextmanager
+    def _ctx():
+        call_idx = 0
+        saved = []
+        for mod in model.modules():
+            if type(mod).__name__ == "Inkling2LoopTopKRouter":
+                orig_fwd = mod.forward
 
-    return mock.patch("torch.topk", side_effect=wrapped_topk)
+                def _make_wrapped(m, orig):
+                    def wrapped(hidden_states):
+                        nonlocal call_idx
+                        flat = hidden_states.float().reshape(-1, m.hidden_dim)
+                        logits = torch.nn.functional.linear(flat, m.weight.float())
+                        scores = m.score_fn(logits)
+                        if not replay:
+                            indices = torch.topk(
+                                scores + m.e_score_correction_bias, m.top_k, dim=-1, sorted=False
+                            ).indices
+                            record_list.append(indices.detach().clone())
+                        else:
+                            indices = record_list[call_idx]
+                            call_idx += 1
+                        weights = scores.gather(1, indices)
+                        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+                        return logits, weights * m.routed_scaling_factor, indices
+
+                    return wrapped
+
+                saved.append((mod, orig_fwd))
+                mod.forward = _make_wrapped(mod, orig_fwd)
+        try:
+            yield
+        finally:
+            for mod, orig_fwd in saved:
+                mod.forward = orig_fwd
+
+    return _ctx()
 
 
 def check_checkpointed_mini_lora_step() -> None:
@@ -432,7 +456,7 @@ def check_checkpointed_mini_lora_step() -> None:
         with (
             mock.patch.dict(os.environ, {"HALO_INKLING2_FUSED_ATTN": flag}),
             mock.patch("halo.models.attention.inkling2_relative_flex.fused_inkling2_attention", side_effect=spy_fused),
-            _freeze_topk_indices(recorded_topk, replay=replay_topk),
+            _freeze_router_indices(model, recorded_topk, replay=replay_topk),
         ):
             for ids, mask, labels in batches:
                 opt.zero_grad(set_to_none=True)
@@ -509,7 +533,7 @@ def check_full_ft_trainable_proj() -> None:
         with (
             mock.patch.dict(os.environ, {"HALO_INKLING2_FUSED_ATTN": flag}),
             mock.patch("halo.models.attention.inkling2_relative_flex.fused_inkling2_attention", side_effect=spy),
-            _freeze_topk_indices(recorded_topk, replay=replay_topk),
+            _freeze_router_indices(m, recorded_topk, replay=replay_topk),
         ):
             logits = m(input_ids=ids, use_cache=False).logits
             logits.float().square().mean().backward()
