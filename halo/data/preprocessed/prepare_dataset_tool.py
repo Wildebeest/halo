@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from accelerate import PartialState
@@ -20,6 +21,7 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.preprocessed.fast_text import fast_text_prep_enabled, prewarm_fast_bpe_library
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -82,6 +84,8 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
+    if getattr(config, "mode", None) == "text" and fast_text_prep_enabled():
+        prewarm_fast_bpe_library()
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
@@ -344,8 +348,22 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        if (
+            not config.is_vlm
+            and getattr(config, "mode", None) == "text"
+            and fast_text_prep_enabled()
+            and os.path.isdir(config.model_name_or_path)
+            and os.path.isfile(args.input)
+        ):
+            prewarm_fast_bpe_library()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                tok_future = pool.submit(load_tokenizer, config)
+                ds_future = pool.submit(load_input_dataset, args)
+                tokenizer_or_processor = tok_future.result()
+                dataset = ds_future.result()
+        else:
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            dataset = load_input_dataset(args)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

@@ -265,9 +265,11 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-Each tokenize, filter, label and pack step writes a full copy of the corpus. The tool writes them to a
+On the `coordinated_map` path, each tokenize, filter, label and pack step writes a full copy of the corpus to a
 scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
-copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same
+copies, plus the baked dataset for an S3 or Hub output. Single-process raw-text (`--mode text`, `tokenizer_backend=hf`)
+bakes bypass those intermediate scratch copies via the in-memory PyArrow/C11 fast path (`halo/data/preprocessed/fast_text.py`;
+set `HALO_FAST_TEXT_PREP=0` to restore the staged `coordinated_map` path). The scratch directory is named after `--output`, so a rerun to the same
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
 width of `input_ids` (`int32`).
 
