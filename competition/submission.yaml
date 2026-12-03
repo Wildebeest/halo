@@ -23,23 +23,32 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
+track: "opt-hf"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks:
+  - "modal"
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Native C11 ByteLevel-BPE, zero-copy Arrow, and fused BFD text preparation"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  Replaces the slow forked-multiprocessing HuggingFace datasets.map tokenization and TRL BFD packing
+  pipeline for single-process text dataset preparation with an in-memory zero-copy PyArrow path backed
+  by a pure C11/pthreads ByteLevel-BPE encoder and zero-allocation counting-sort BFD packer
+  (halo/data/preprocessed/_fast_bpe.c, halo/data/preprocessed/fast_text.py), plus direct memory-mapped
+  PyArrow Parquet loading (halo/data/sources/loading.py) and overlapped tokenizer/dataset loading
+  (halo/data/preprocessed/prepare_dataset_tool.py, tokenization.py, preparation.py). Preserves bit-for-bit
+  output identity across all 100,000 FineWeb-Edu rows via a strict runtime equivalence guard and LPT
+  multi-threaded HuggingFace fallback for special/non-ASCII rows.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-base_commit: ""
+base_commit: "2e91de0e3aab1387d608845ecc3ec119c7924775"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -54,11 +63,11 @@ base_commit: ""
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16"
+  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
+  gpus: 1
+  hardware: "CPU (16 cores, Modal)"
+  minutes: 2
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +77,24 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
+  baseline: 2392.6
+  value: 26157.5
   seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  conditions: 'reference row qwen3-4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
+    on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
+    per side, base 2e91de0e3aab1387d608845ecc3ec119c7924775, gain 10.9328 (+993.28%): the geometric mean of the speedups of
+    the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat:
+    inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the head''s
+    warm-up launch: whole sample 69.4/29.6, 33.9. Seconds the head''s median saves in the clock and from launch to exit: whole
+    sample 38.0/39.8. The head''s warm-up launch in the clock over its measured median: whole sample 1.00. CPU seconds in
+    the clock per pinned CPU and second, the median base/head: whole sample 0.68/0.32 by process tree, -/- by cgroup.'
+  points:
+  - label: whole sample
+    baseline: 2392.6
+    value: 26157.5
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,11 +104,11 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "data-processing"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
+  dataset: "HuggingFaceFW/fineweb-edu"
+  subset: "sample-10BT"
   dataset_reason: ""
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
@@ -120,8 +135,8 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Modal 16-CPU containers (public.ecr.aws/whitecircle/halo:blackwell-1.3.0) with Modal Volume v2 for CPU16 profiling, parity and convention test suites, official 3-repeat compare.py run measurements, and cold-cache reproduction verification."
+  url: ""
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -155,11 +170,28 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts:
+  - "competition/results/qwen3-4b-data-processing-cpu16/result.json"
+agents:
+  - {name: "Antigravity", model: "Gemini (Google DeepMind)"}
+  - {name: "Codex CLI", model: "gpt-6.2-astra"}
+notes: >-
+  The same fast path also accelerates qwen3-4b-tokenization-cpu16 (32,302,232.1 vs 4,074,464.5 text-tokens/s,
+  7.928x, all four checks passing). All data-preparation and convention tests plus cold-cache reproduction
+  without HF_TOKEN pass on the benchmarked commit (c4384722e4aec1376b3b343066ded59fd65c6aed); the final
+  commit only adds result.json and updates competition/submission.yaml and competition/SUBMISSION.md.
+  Set HALO_FAST_TEXT_PREP=0 to disable the fast path and fall back to stock Dataset.map.
+limitations: >-
+  The native C11 ByteLevel-BPE path targets single-process text dataset preparation with unmodified
+  HuggingFace fast ByteLevel-BPE tokenizers matching Qwen2/Qwen3 or Llama-3/Muse/Nemotron pre-tokenizer
+  patterns (requiring a C11 compiler on PATH for the ~0.15 s process-private build). Rows containing
+  non-ASCII characters outside the BMP NFC-safe table, added/special token strings, or invalid UTF-8
+  automatically route to a parallel HuggingFace tokenizer fallback. Multi-rank distributed preparation,
+  chat/preference/multimodal datasets, and SentencePiece/Unigram tokenizers fall back unchanged to stock
+  Dataset.map.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra:
+  model: "Qwen/Qwen3-4B-Instruct-2507"
+  reference_row: "qwen3-4b-data-processing-cpu16"
