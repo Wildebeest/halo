@@ -1,5 +1,5 @@
-"""Fused Triton ops and frozen-base LoRA combine for Muse Glimmer: exact-bf16 SwiGLU,
-attention sigmoid output gate, QK-Norm + Q-scale + RoPE/NoPE, and addmm LoRA combine."""
+"""Fused Triton ops and zero-z native-dropout LoRA combine for Muse Glimmer: exact-bf16 SwiGLU,
+attention sigmoid output gate, lean QK-Norm + Q-scale + RoPE/NoPE, and addmm LoRA combine."""
 
 from __future__ import annotations
 
@@ -12,24 +12,33 @@ from torch.autograd.function import once_differentiable
 
 from halo.kernels.muse_norms import _is_plain_tensor, muse_glimmer_fast_enabled
 
-_ELEM_BLOCK = 1024
+_ELEM_BLOCK = 2048
+_ELEM_WARPS = 8
 _MAX_GRID_X = (1 << 31) - 1
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _QK_HEADS_PER_BLOCK = 4
 _SUPPORTED_HEAD_DIMS = (16, 32, 64, 128, 256)
 
+try:
+    from peft.tuners.lora.layer import Linear as _PeftLoraLinear
+except ImportError:
+    _PeftLoraLinear = None
+
+
+def _has_no_global_hooks() -> bool:
+    nn_mod = torch.nn.modules.module
+    return not (
+        nn_mod._global_forward_hooks
+        or nn_mod._global_forward_pre_hooks
+        or nn_mod._global_backward_hooks
+        or nn_mod._global_backward_pre_hooks
+    )
+
 
 def _has_no_module_hooks(mod: nn.Module) -> bool:
-    nn_mod = torch.nn.modules.module
     return (
-        not mod._forward_hooks
-        and not mod._forward_pre_hooks
-        and not mod._backward_hooks
-        and not mod._backward_pre_hooks
-        and not nn_mod._global_forward_hooks
-        and not nn_mod._global_forward_pre_hooks
-        and not nn_mod._global_backward_hooks
-        and not nn_mod._global_backward_pre_hooks
+        not (mod._forward_hooks or mod._forward_pre_hooks or mod._backward_hooks or mod._backward_pre_hooks)
+        and _has_no_global_hooks()
     )
 
 
@@ -50,7 +59,6 @@ def _muse_swiglu_fwd_kernel(gate_ptr, up_ptr, out_ptr, n_elem: tl.int64, BLOCK: 
     mask = offs < n_elem
     g = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     u = tl.load(up_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    # Round silu(gate) to output dtype before multiplying by up to match eager bf16/fp16.
     a = (g * tl.sigmoid(g)).to(out_ptr.dtype.element_ty).to(tl.float32)
     out = (a * u).to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + offs, out, mask=mask)
@@ -82,9 +90,9 @@ class _FusedMuseSwiGLU(torch.autograd.Function):
         out = torch.empty_like(g)
         n_elem = g.numel()
         if n_elem > 0:
-            grid = (triton.cdiv(n_elem, _ELEM_BLOCK),)
-            with torch.cuda.device(g.device):
-                _muse_swiglu_fwd_kernel[grid](g, u, out, n_elem, BLOCK=_ELEM_BLOCK, num_warps=4)
+            _muse_swiglu_fwd_kernel[(triton.cdiv(n_elem, _ELEM_BLOCK),)](
+                g, u, out, n_elem, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS
+            )
         ctx.save_for_backward(g, u)
         return out
 
@@ -97,9 +105,9 @@ class _FusedMuseSwiGLU(torch.autograd.Function):
         dup = torch.empty_like(u)
         n_elem = g.numel()
         if n_elem > 0:
-            grid = (triton.cdiv(n_elem, _ELEM_BLOCK),)
-            with torch.cuda.device(g.device):
-                _muse_swiglu_bwd_kernel[grid](g, u, dout, dgate, dup, n_elem, BLOCK=_ELEM_BLOCK, num_warps=4)
+            _muse_swiglu_bwd_kernel[(triton.cdiv(n_elem, _ELEM_BLOCK),)](
+                g, u, dout, dgate, dup, n_elem, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS
+            )
         return (
             dgate if ctx.needs_input_grad[0] else None,
             dup if ctx.needs_input_grad[1] else None,
@@ -110,14 +118,14 @@ def fused_muse_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     """Fused ``F.silu(gate) * up`` preserving eager bf16/fp16 rounding and saving only ``(gate, up)``."""
     if (
         not muse_glimmer_fast_enabled()
-        or torch.compiler.is_compiling()
-        or torch.is_autocast_enabled("cuda")
         or not gate.is_cuda
         or up.device != gate.device
         or gate.dtype != up.dtype
         or gate.dtype not in _SUPPORTED_DTYPES
         or gate.shape != up.shape
         or not (_is_plain_tensor(gate) and _is_plain_tensor(up))
+        or torch.compiler.is_compiling()
+        or torch.is_autocast_enabled("cuda")
         or triton.cdiv(gate.numel(), _ELEM_BLOCK) > _MAX_GRID_X
     ):
         return F.silu(gate) * up
@@ -176,9 +184,9 @@ class _FusedMuseSigmoidGate(torch.autograd.Function):
         sig = torch.empty_like(g)
         n_elem = a.numel()
         if n_elem > 0:
-            grid = (triton.cdiv(n_elem, _ELEM_BLOCK),)
-            with torch.cuda.device(a.device):
-                _muse_sigmoid_gate_fwd_kernel[grid](a, g, out, sig, n_elem, BLOCK=_ELEM_BLOCK, num_warps=4)
+            _muse_sigmoid_gate_fwd_kernel[(triton.cdiv(n_elem, _ELEM_BLOCK),)](
+                a, g, out, sig, n_elem, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS
+            )
         ctx.save_for_backward(a, sig)
         return out
 
@@ -195,20 +203,18 @@ class _FusedMuseSigmoidGate(torch.autograd.Function):
         dg = torch.empty_like(sig) if need_dg else sig
         n_elem = a.numel()
         if n_elem > 0:
-            grid = (triton.cdiv(n_elem, _ELEM_BLOCK),)
-            with torch.cuda.device(a.device):
-                _muse_sigmoid_gate_bwd_kernel[grid](
-                    a,
-                    sig,
-                    dout,
-                    da,
-                    dg,
-                    n_elem,
-                    NEED_DA=need_da,
-                    NEED_DG=need_dg,
-                    BLOCK=_ELEM_BLOCK,
-                    num_warps=4,
-                )
+            _muse_sigmoid_gate_bwd_kernel[(triton.cdiv(n_elem, _ELEM_BLOCK),)](
+                a,
+                sig,
+                dout,
+                da,
+                dg,
+                n_elem,
+                NEED_DA=need_da,
+                NEED_DG=need_dg,
+                BLOCK=_ELEM_BLOCK,
+                num_warps=_ELEM_WARPS,
+            )
         return da if need_da else None, dg if need_dg else None
 
 
@@ -216,14 +222,14 @@ def fused_muse_sigmoid_gate(attn_output: torch.Tensor, gate_raw: torch.Tensor) -
     """Fused ``attn_output * torch.sigmoid(gate_raw)`` preserving eager bf16/fp16 rounding."""
     if (
         not muse_glimmer_fast_enabled()
-        or torch.compiler.is_compiling()
-        or torch.is_autocast_enabled("cuda")
         or not attn_output.is_cuda
         or gate_raw.device != attn_output.device
         or attn_output.dtype != gate_raw.dtype
         or attn_output.dtype not in _SUPPORTED_DTYPES
         or attn_output.shape != gate_raw.shape
         or not (_is_plain_tensor(attn_output) and _is_plain_tensor(gate_raw))
+        or torch.compiler.is_compiling()
+        or torch.is_autocast_enabled("cuda")
         or triton.cdiv(attn_output.numel(), _ELEM_BLOCK) > _MAX_GRID_X
     ):
         return attn_output * torch.sigmoid(gate_raw)
@@ -231,36 +237,11 @@ def fused_muse_sigmoid_gate(attn_output: torch.Tensor, gate_raw: torch.Tensor) -
 
 
 # ---------------------------------------------------------------------------
-# 3. Fused QK-Norm + Q-scale + RoPE/NoPE in [B, S, H, D] layout
+# 3. Lean Fused QK-Norm + Q-scale + RoPE/NoPE on contiguous [B, S, H, D]
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(
-    do_not_specialize=[
-        "batch_size",
-        "seq_len",
-        "num_q_heads",
-        "num_kv_heads",
-        "q_groups",
-        "cos_batch",
-        "sq_b",
-        "sq_s",
-        "sq_h",
-        "sk_b",
-        "sk_s",
-        "sk_h",
-        "soq_b",
-        "soq_s",
-        "soq_h",
-        "sok_b",
-        "sok_s",
-        "sok_h",
-        "sc_b",
-        "sc_s",
-        "ss_b",
-        "ss_s",
-    ]
-)
+@triton.jit(do_not_specialize=["batch_size", "seq_len", "cos_batch"])
 def _muse_qk_norm_rope_fwd_kernel(
     q_ptr,
     k_ptr,
@@ -276,22 +257,6 @@ def _muse_qk_norm_rope_fwd_kernel(
     num_kv_heads: tl.int64,
     q_groups: tl.int64,
     cos_batch: tl.int64,
-    sq_b: tl.int64,
-    sq_s: tl.int64,
-    sq_h: tl.int64,
-    sk_b: tl.int64,
-    sk_s: tl.int64,
-    sk_h: tl.int64,
-    soq_b: tl.int64,
-    soq_s: tl.int64,
-    soq_h: tl.int64,
-    sok_b: tl.int64,
-    sok_s: tl.int64,
-    sok_h: tl.int64,
-    sc_b: tl.int64,
-    sc_s: tl.int64,
-    ss_b: tl.int64,
-    ss_s: tl.int64,
     eps,
     qk_scale,
     HAS_ROPE: tl.constexpr,
@@ -305,6 +270,7 @@ def _muse_qk_norm_rope_fwd_kernel(
     if b >= batch_size:
         return
 
+    dim: tl.constexpr = 2 * HALF_D
     is_q = grp < q_groups
     d_offs = tl.arange(0, HALF_D).to(tl.int64)
     h_local = tl.arange(0, BLOCK_H).to(tl.int64)
@@ -312,25 +278,22 @@ def _muse_qk_norm_rope_fwd_kernel(
     if is_q:
         h_idx = grp * BLOCK_H + h_local
         h_mask = h_idx < num_q_heads
-        in_base = b * sq_b + s * sq_s + h_idx[:, None] * sq_h
-        out_base = b * soq_b + s * soq_s + h_idx[:, None] * soq_h
-        x1 = tl.load(q_ptr + in_base + d_offs[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-        x2 = tl.load(q_ptr + in_base + (HALF_D + d_offs)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-        sum_sq = tl.sum(x1 * x1 + x2 * x2, axis=1)
-        rstd = tl.rsqrt(sum_sq / (2 * HALF_D) + eps)
-        tl.store(qrstd_ptr + (b * seq_len + s) * num_q_heads + h_idx, rstd, mask=h_mask)
+        base = (tok * num_q_heads + h_idx[:, None]) * dim
+        x1 = tl.load(q_ptr + base + d_offs[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
+        x2 = tl.load(q_ptr + base + (HALF_D + d_offs)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(x1 * x1 + x2 * x2, axis=1) / dim + eps)
+        tl.store(qrstd_ptr + tok * num_q_heads + h_idx, rstd, mask=h_mask)
         n1 = (x1 * rstd[:, None]).to(oq_ptr.dtype.element_ty).to(tl.float32)
         n2 = (x2 * rstd[:, None]).to(oq_ptr.dtype.element_ty).to(tl.float32)
         n1 = (n1 * qk_scale).to(oq_ptr.dtype.element_ty).to(tl.float32)
         n2 = (n2 * qk_scale).to(oq_ptr.dtype.element_ty).to(tl.float32)
         if HAS_ROPE:
             b_c = tl.where(cos_batch > 1, b, tl.full((), 0, dtype=tl.int64))
-            c_base = b_c * sc_b + s * sc_s
-            s_base = b_c * ss_b + s * ss_s
-            c1 = tl.load(cos_ptr + c_base + d_offs).to(tl.float32)
-            c2 = tl.load(cos_ptr + c_base + HALF_D + d_offs).to(tl.float32)
-            s1 = tl.load(sin_ptr + s_base + d_offs).to(tl.float32)
-            s2 = tl.load(sin_ptr + s_base + HALF_D + d_offs).to(tl.float32)
+            cs_base = (b_c * seq_len + s) * dim
+            c1 = tl.load(cos_ptr + cs_base + d_offs).to(tl.float32)
+            c2 = tl.load(cos_ptr + cs_base + HALF_D + d_offs).to(tl.float32)
+            s1 = tl.load(sin_ptr + cs_base + d_offs).to(tl.float32)
+            s2 = tl.load(sin_ptr + cs_base + HALF_D + d_offs).to(tl.float32)
             p1a = (n1 * c1[None, :]).to(oq_ptr.dtype.element_ty).to(tl.float32)
             p1b = ((-n2) * s1[None, :]).to(oq_ptr.dtype.element_ty).to(tl.float32)
             p2a = (n2 * c2[None, :]).to(oq_ptr.dtype.element_ty).to(tl.float32)
@@ -340,28 +303,25 @@ def _muse_qk_norm_rope_fwd_kernel(
         else:
             y1 = n1.to(oq_ptr.dtype.element_ty)
             y2 = n2.to(oq_ptr.dtype.element_ty)
-        tl.store(oq_ptr + out_base + d_offs[None, :], y1, mask=h_mask[:, None])
-        tl.store(oq_ptr + out_base + (HALF_D + d_offs)[None, :], y2, mask=h_mask[:, None])
+        tl.store(oq_ptr + base + d_offs[None, :], y1, mask=h_mask[:, None])
+        tl.store(oq_ptr + base + (HALF_D + d_offs)[None, :], y2, mask=h_mask[:, None])
     else:
         h_idx = (grp - q_groups) * BLOCK_H + h_local
         h_mask = h_idx < num_kv_heads
-        in_base = b * sk_b + s * sk_s + h_idx[:, None] * sk_h
-        out_base = b * sok_b + s * sok_s + h_idx[:, None] * sok_h
-        x1 = tl.load(k_ptr + in_base + d_offs[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-        x2 = tl.load(k_ptr + in_base + (HALF_D + d_offs)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-        sum_sq = tl.sum(x1 * x1 + x2 * x2, axis=1)
-        rstd = tl.rsqrt(sum_sq / (2 * HALF_D) + eps)
-        tl.store(krstd_ptr + (b * seq_len + s) * num_kv_heads + h_idx, rstd, mask=h_mask)
+        base = (tok * num_kv_heads + h_idx[:, None]) * dim
+        x1 = tl.load(k_ptr + base + d_offs[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
+        x2 = tl.load(k_ptr + base + (HALF_D + d_offs)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(x1 * x1 + x2 * x2, axis=1) / dim + eps)
+        tl.store(krstd_ptr + tok * num_kv_heads + h_idx, rstd, mask=h_mask)
         n1 = (x1 * rstd[:, None]).to(ok_ptr.dtype.element_ty).to(tl.float32)
         n2 = (x2 * rstd[:, None]).to(ok_ptr.dtype.element_ty).to(tl.float32)
         if HAS_ROPE:
             b_c = tl.where(cos_batch > 1, b, tl.full((), 0, dtype=tl.int64))
-            c_base = b_c * sc_b + s * sc_s
-            s_base = b_c * ss_b + s * ss_s
-            c1 = tl.load(cos_ptr + c_base + d_offs).to(tl.float32)
-            c2 = tl.load(cos_ptr + c_base + HALF_D + d_offs).to(tl.float32)
-            s1 = tl.load(sin_ptr + s_base + d_offs).to(tl.float32)
-            s2 = tl.load(sin_ptr + s_base + HALF_D + d_offs).to(tl.float32)
+            cs_base = (b_c * seq_len + s) * dim
+            c1 = tl.load(cos_ptr + cs_base + d_offs).to(tl.float32)
+            c2 = tl.load(cos_ptr + cs_base + HALF_D + d_offs).to(tl.float32)
+            s1 = tl.load(sin_ptr + cs_base + d_offs).to(tl.float32)
+            s2 = tl.load(sin_ptr + cs_base + HALF_D + d_offs).to(tl.float32)
             p1a = (n1 * c1[None, :]).to(ok_ptr.dtype.element_ty).to(tl.float32)
             p1b = ((-n2) * s1[None, :]).to(ok_ptr.dtype.element_ty).to(tl.float32)
             p2a = (n2 * c2[None, :]).to(ok_ptr.dtype.element_ty).to(tl.float32)
@@ -371,41 +331,12 @@ def _muse_qk_norm_rope_fwd_kernel(
         else:
             y1 = n1.to(ok_ptr.dtype.element_ty)
             y2 = n2.to(ok_ptr.dtype.element_ty)
-        tl.store(ok_ptr + out_base + d_offs[None, :], y1, mask=h_mask[:, None])
-        tl.store(ok_ptr + out_base + (HALF_D + d_offs)[None, :], y2, mask=h_mask[:, None])
+        tl.store(ok_ptr + base + d_offs[None, :], y1, mask=h_mask[:, None])
+        tl.store(ok_ptr + base + (HALF_D + d_offs)[None, :], y2, mask=h_mask[:, None])
 
 
 @triton.jit(
-    do_not_specialize=[
-        "batch_size",
-        "seq_len",
-        "num_q_heads",
-        "num_kv_heads",
-        "q_groups",
-        "cos_batch",
-        "sq_b",
-        "sq_s",
-        "sq_h",
-        "sk_b",
-        "sk_s",
-        "sk_h",
-        "sdq_b",
-        "sdq_s",
-        "sdq_h",
-        "sdk_b",
-        "sdk_s",
-        "sdk_h",
-        "sdxq_b",
-        "sdxq_s",
-        "sdxq_h",
-        "sdxk_b",
-        "sdxk_s",
-        "sdxk_h",
-        "sc_b",
-        "sc_s",
-        "ss_b",
-        "ss_s",
-    ]
+    do_not_specialize=["batch_size", "seq_len", "cos_batch", "sdq_b", "sdq_s", "sdq_h", "sdk_b", "sdk_s", "sdk_h"]
 )
 def _muse_qk_norm_rope_bwd_kernel(
     q_ptr,
@@ -424,28 +355,12 @@ def _muse_qk_norm_rope_bwd_kernel(
     num_kv_heads: tl.int64,
     q_groups: tl.int64,
     cos_batch: tl.int64,
-    sq_b: tl.int64,
-    sq_s: tl.int64,
-    sq_h: tl.int64,
-    sk_b: tl.int64,
-    sk_s: tl.int64,
-    sk_h: tl.int64,
     sdq_b: tl.int64,
     sdq_s: tl.int64,
     sdq_h: tl.int64,
     sdk_b: tl.int64,
     sdk_s: tl.int64,
     sdk_h: tl.int64,
-    sdxq_b: tl.int64,
-    sdxq_s: tl.int64,
-    sdxq_h: tl.int64,
-    sdxk_b: tl.int64,
-    sdxk_s: tl.int64,
-    sdxk_h: tl.int64,
-    sc_b: tl.int64,
-    sc_s: tl.int64,
-    ss_b: tl.int64,
-    ss_s: tl.int64,
     qk_scale,
     HAS_ROPE: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -458,6 +373,7 @@ def _muse_qk_norm_rope_bwd_kernel(
     if b >= batch_size:
         return
 
+    dim: tl.constexpr = 2 * HALF_D
     is_q = grp < q_groups
     d_offs = tl.arange(0, HALF_D).to(tl.int64)
     h_local = tl.arange(0, BLOCK_H).to(tl.int64)
@@ -470,12 +386,11 @@ def _muse_qk_norm_rope_bwd_kernel(
         dy2 = tl.load(dq_ptr + dy_base + (HALF_D + d_offs)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
         if HAS_ROPE:
             b_c = tl.where(cos_batch > 1, b, tl.full((), 0, dtype=tl.int64))
-            c_base = b_c * sc_b + s * sc_s
-            s_base = b_c * ss_b + s * ss_s
-            c1 = tl.load(cos_ptr + c_base + d_offs).to(tl.float32)
-            c2 = tl.load(cos_ptr + c_base + HALF_D + d_offs).to(tl.float32)
-            s1 = tl.load(sin_ptr + s_base + d_offs).to(tl.float32)
-            s2 = tl.load(sin_ptr + s_base + HALF_D + d_offs).to(tl.float32)
+            cs_base = (b_c * seq_len + s) * dim
+            c1 = tl.load(cos_ptr + cs_base + d_offs).to(tl.float32)
+            c2 = tl.load(cos_ptr + cs_base + HALF_D + d_offs).to(tl.float32)
+            s1 = tl.load(sin_ptr + cs_base + d_offs).to(tl.float32)
+            s2 = tl.load(sin_ptr + cs_base + HALF_D + d_offs).to(tl.float32)
             a1 = (dy1 * c1[None, :]).to(dxq_ptr.dtype.element_ty).to(tl.float32)
             b1 = (dy2 * s2[None, :]).to(dxq_ptr.dtype.element_ty).to(tl.float32)
             a2 = (dy2 * c2[None, :]).to(dxq_ptr.dtype.element_ty).to(tl.float32)
@@ -487,16 +402,15 @@ def _muse_qk_norm_rope_bwd_kernel(
             dn2 = dy2
         dn1 = (dn1 * qk_scale).to(dxq_ptr.dtype.element_ty).to(tl.float32)
         dn2 = (dn2 * qk_scale).to(dxq_ptr.dtype.element_ty).to(tl.float32)
-        x_base = b * sq_b + s * sq_s + h_idx[:, None] * sq_h
-        x1 = tl.load(q_ptr + x_base + d_offs[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-        x2 = tl.load(q_ptr + x_base + (HALF_D + d_offs)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-        rstd = tl.load(qrstd_ptr + (b * seq_len + s) * num_q_heads + h_idx, mask=h_mask, other=0.0).to(tl.float32)
-        coeff = (tl.sum(dn1 * x1 + dn2 * x2, axis=1) / (2 * HALF_D)) * (rstd * rstd)
+        base = (tok * num_q_heads + h_idx[:, None]) * dim
+        x1 = tl.load(q_ptr + base + d_offs[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
+        x2 = tl.load(q_ptr + base + (HALF_D + d_offs)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
+        rstd = tl.load(qrstd_ptr + tok * num_q_heads + h_idx, mask=h_mask, other=0.0).to(tl.float32)
+        coeff = (tl.sum(dn1 * x1 + dn2 * x2, axis=1) / dim) * (rstd * rstd)
         dx1 = (rstd[:, None] * (dn1 - coeff[:, None] * x1)).to(dxq_ptr.dtype.element_ty)
         dx2 = (rstd[:, None] * (dn2 - coeff[:, None] * x2)).to(dxq_ptr.dtype.element_ty)
-        out_base = b * sdxq_b + s * sdxq_s + h_idx[:, None] * sdxq_h
-        tl.store(dxq_ptr + out_base + d_offs[None, :], dx1, mask=h_mask[:, None])
-        tl.store(dxq_ptr + out_base + (HALF_D + d_offs)[None, :], dx2, mask=h_mask[:, None])
+        tl.store(dxq_ptr + base + d_offs[None, :], dx1, mask=h_mask[:, None])
+        tl.store(dxq_ptr + base + (HALF_D + d_offs)[None, :], dx2, mask=h_mask[:, None])
     else:
         h_idx = (grp - q_groups) * BLOCK_H + h_local
         h_mask = h_idx < num_kv_heads
@@ -505,12 +419,11 @@ def _muse_qk_norm_rope_bwd_kernel(
         dy2 = tl.load(dk_ptr + dy_base + (HALF_D + d_offs)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
         if HAS_ROPE:
             b_c = tl.where(cos_batch > 1, b, tl.full((), 0, dtype=tl.int64))
-            c_base = b_c * sc_b + s * sc_s
-            s_base = b_c * ss_b + s * ss_s
-            c1 = tl.load(cos_ptr + c_base + d_offs).to(tl.float32)
-            c2 = tl.load(cos_ptr + c_base + HALF_D + d_offs).to(tl.float32)
-            s1 = tl.load(sin_ptr + s_base + d_offs).to(tl.float32)
-            s2 = tl.load(sin_ptr + s_base + HALF_D + d_offs).to(tl.float32)
+            cs_base = (b_c * seq_len + s) * dim
+            c1 = tl.load(cos_ptr + cs_base + d_offs).to(tl.float32)
+            c2 = tl.load(cos_ptr + cs_base + HALF_D + d_offs).to(tl.float32)
+            s1 = tl.load(sin_ptr + cs_base + d_offs).to(tl.float32)
+            s2 = tl.load(sin_ptr + cs_base + HALF_D + d_offs).to(tl.float32)
             a1 = (dy1 * c1[None, :]).to(dxk_ptr.dtype.element_ty).to(tl.float32)
             b1 = (dy2 * s2[None, :]).to(dxk_ptr.dtype.element_ty).to(tl.float32)
             a2 = (dy2 * c2[None, :]).to(dxk_ptr.dtype.element_ty).to(tl.float32)
@@ -520,16 +433,15 @@ def _muse_qk_norm_rope_bwd_kernel(
         else:
             dn1 = dy1
             dn2 = dy2
-        x_base = b * sk_b + s * sk_s + h_idx[:, None] * sk_h
-        x1 = tl.load(k_ptr + x_base + d_offs[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-        x2 = tl.load(k_ptr + x_base + (HALF_D + d_offs)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-        rstd = tl.load(krstd_ptr + (b * seq_len + s) * num_kv_heads + h_idx, mask=h_mask, other=0.0).to(tl.float32)
-        coeff = (tl.sum(dn1 * x1 + dn2 * x2, axis=1) / (2 * HALF_D)) * (rstd * rstd)
+        base = (tok * num_kv_heads + h_idx[:, None]) * dim
+        x1 = tl.load(k_ptr + base + d_offs[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
+        x2 = tl.load(k_ptr + base + (HALF_D + d_offs)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
+        rstd = tl.load(krstd_ptr + tok * num_kv_heads + h_idx, mask=h_mask, other=0.0).to(tl.float32)
+        coeff = (tl.sum(dn1 * x1 + dn2 * x2, axis=1) / dim) * (rstd * rstd)
         dx1 = (rstd[:, None] * (dn1 - coeff[:, None] * x1)).to(dxk_ptr.dtype.element_ty)
         dx2 = (rstd[:, None] * (dn2 - coeff[:, None] * x2)).to(dxk_ptr.dtype.element_ty)
-        out_base = b * sdxk_b + s * sdxk_s + h_idx[:, None] * sdxk_h
-        tl.store(dxk_ptr + out_base + d_offs[None, :], dx1, mask=h_mask[:, None])
-        tl.store(dxk_ptr + out_base + (HALF_D + d_offs)[None, :], dx2, mask=h_mask[:, None])
+        tl.store(dxk_ptr + base + d_offs[None, :], dx1, mask=h_mask[:, None])
+        tl.store(dxk_ptr + base + (HALF_D + d_offs)[None, :], dx2, mask=h_mask[:, None])
 
 
 class _FusedMuseQKNormRoPE(torch.autograd.Function):
@@ -543,71 +455,50 @@ class _FusedMuseQKNormRoPE(torch.autograd.Function):
         eps: float,
         qk_scale: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Inputs are [B, S, H, D] with unit last stride.
-        q = q_raw.contiguous() if q_raw.stride(-1) != 1 or q_raw.is_neg() else q_raw
-        k = k_raw.contiguous() if k_raw.stride(-1) != 1 or k_raw.is_neg() else k_raw
+        q = _ensure_contig(q_raw)
+        k = _ensure_contig(k_raw)
         batch_size, seq_len, num_q_heads, head_dim = q.shape
         num_kv_heads = k.shape[2]
-        oq = torch.empty((batch_size, seq_len, num_q_heads, head_dim), device=q.device, dtype=q.dtype)
-        ok = torch.empty((batch_size, seq_len, num_kv_heads, head_dim), device=k.device, dtype=k.dtype)
+        oq = torch.empty_like(q)
+        ok = torch.empty_like(k)
         qrstd = torch.empty((batch_size, seq_len, num_q_heads), device=q.device, dtype=torch.float32)
         krstd = torch.empty((batch_size, seq_len, num_kv_heads), device=k.device, dtype=torch.float32)
         has_rope = cos is not None and sin is not None
         if has_rope:
-            cos_t = cos.contiguous() if cos.stride(-1) != 1 else cos
-            sin_t = sin.contiguous() if sin.stride(-1) != 1 else sin
+            cos_t = _ensure_contig(cos)
+            sin_t = _ensure_contig(sin)
             cos_batch = cos_t.shape[0]
-            sc_b, sc_s = cos_t.stride(0), cos_t.stride(1)
-            ss_b, ss_s = sin_t.stride(0), sin_t.stride(1)
         else:
             cos_t = q
             sin_t = q
             cos_batch = 1
-            sc_b = sc_s = ss_b = ss_s = 0
 
         q_groups = triton.cdiv(num_q_heads, _QK_HEADS_PER_BLOCK)
         kv_groups = triton.cdiv(num_kv_heads, _QK_HEADS_PER_BLOCK)
         n_tokens = batch_size * seq_len
         if n_tokens > 0:
-            with torch.cuda.device(q.device):
-                _muse_qk_norm_rope_fwd_kernel[(n_tokens, q_groups + kv_groups)](
-                    q,
-                    k,
-                    cos_t,
-                    sin_t,
-                    oq,
-                    ok,
-                    qrstd,
-                    krstd,
-                    batch_size,
-                    seq_len,
-                    num_q_heads,
-                    num_kv_heads,
-                    q_groups,
-                    cos_batch,
-                    q.stride(0),
-                    q.stride(1),
-                    q.stride(2),
-                    k.stride(0),
-                    k.stride(1),
-                    k.stride(2),
-                    oq.stride(0),
-                    oq.stride(1),
-                    oq.stride(2),
-                    ok.stride(0),
-                    ok.stride(1),
-                    ok.stride(2),
-                    sc_b,
-                    sc_s,
-                    ss_b,
-                    ss_s,
-                    float(eps),
-                    float(qk_scale),
-                    HAS_ROPE=has_rope,
-                    BLOCK_H=_QK_HEADS_PER_BLOCK,
-                    HALF_D=head_dim // 2,
-                    num_warps=4,
-                )
+            _muse_qk_norm_rope_fwd_kernel[(n_tokens, q_groups + kv_groups)](
+                q,
+                k,
+                cos_t,
+                sin_t,
+                oq,
+                ok,
+                qrstd,
+                krstd,
+                batch_size,
+                seq_len,
+                num_q_heads,
+                num_kv_heads,
+                q_groups,
+                cos_batch,
+                float(eps),
+                float(qk_scale),
+                HAS_ROPE=has_rope,
+                BLOCK_H=_QK_HEADS_PER_BLOCK,
+                HALF_D=head_dim // 2,
+                num_warps=4,
+            )
         ctx.save_for_backward(q, k, qrstd, krstd, cos_t if has_rope else None, sin_t if has_rope else None)
         ctx.has_rope = has_rope
         ctx.qk_scale = float(qk_scale)
@@ -619,73 +510,61 @@ class _FusedMuseQKNormRoPE(torch.autograd.Function):
         q, k, qrstd, krstd, cos_t, sin_t = ctx.saved_tensors
         if grad_q is None and grad_k is None:
             return None, None, None, None, None, None
-        dq = torch.zeros_like(q) if grad_q is None else (grad_q.contiguous() if grad_q.stride(-1) != 1 or grad_q.is_neg() else grad_q)
-        dk = torch.zeros_like(k) if grad_k is None else (grad_k.contiguous() if grad_k.stride(-1) != 1 or grad_k.is_neg() else grad_k)
+        dq = (
+            torch.zeros_like(q)
+            if grad_q is None
+            else (grad_q.contiguous() if grad_q.stride(-1) != 1 or grad_q.is_neg() else grad_q)
+        )
+        dk = (
+            torch.zeros_like(k)
+            if grad_k is None
+            else (grad_k.contiguous() if grad_k.stride(-1) != 1 or grad_k.is_neg() else grad_k)
+        )
         batch_size, seq_len, num_q_heads, head_dim = q.shape
         num_kv_heads = k.shape[2]
-        dxq = torch.empty((batch_size, seq_len, num_q_heads, head_dim), device=q.device, dtype=q.dtype)
-        dxk = torch.empty((batch_size, seq_len, num_kv_heads, head_dim), device=k.device, dtype=k.dtype)
+        dxq = torch.empty_like(q)
+        dxk = torch.empty_like(k)
         has_rope = ctx.has_rope
         if has_rope:
             cos_batch = cos_t.shape[0]
-            sc_b, sc_s = cos_t.stride(0), cos_t.stride(1)
-            ss_b, ss_s = sin_t.stride(0), sin_t.stride(1)
         else:
             cos_t = q
             sin_t = q
             cos_batch = 1
-            sc_b = sc_s = ss_b = ss_s = 0
 
         q_groups = triton.cdiv(num_q_heads, _QK_HEADS_PER_BLOCK)
         kv_groups = triton.cdiv(num_kv_heads, _QK_HEADS_PER_BLOCK)
         n_tokens = batch_size * seq_len
         if n_tokens > 0:
-            with torch.cuda.device(q.device):
-                _muse_qk_norm_rope_bwd_kernel[(n_tokens, q_groups + kv_groups)](
-                    q,
-                    k,
-                    dq,
-                    dk,
-                    cos_t,
-                    sin_t,
-                    qrstd,
-                    krstd,
-                    dxq,
-                    dxk,
-                    batch_size,
-                    seq_len,
-                    num_q_heads,
-                    num_kv_heads,
-                    q_groups,
-                    cos_batch,
-                    q.stride(0),
-                    q.stride(1),
-                    q.stride(2),
-                    k.stride(0),
-                    k.stride(1),
-                    k.stride(2),
-                    dq.stride(0),
-                    dq.stride(1),
-                    dq.stride(2),
-                    dk.stride(0),
-                    dk.stride(1),
-                    dk.stride(2),
-                    dxq.stride(0),
-                    dxq.stride(1),
-                    dxq.stride(2),
-                    dxk.stride(0),
-                    dxk.stride(1),
-                    dxk.stride(2),
-                    sc_b,
-                    sc_s,
-                    ss_b,
-                    ss_s,
-                    ctx.qk_scale,
-                    HAS_ROPE=has_rope,
-                    BLOCK_H=_QK_HEADS_PER_BLOCK,
-                    HALF_D=head_dim // 2,
-                    num_warps=4,
-                )
+            _muse_qk_norm_rope_bwd_kernel[(n_tokens, q_groups + kv_groups)](
+                q,
+                k,
+                dq,
+                dk,
+                cos_t,
+                sin_t,
+                qrstd,
+                krstd,
+                dxq,
+                dxk,
+                batch_size,
+                seq_len,
+                num_q_heads,
+                num_kv_heads,
+                q_groups,
+                cos_batch,
+                dq.stride(0),
+                dq.stride(1),
+                dq.stride(2),
+                dk.stride(0),
+                dk.stride(1),
+                dk.stride(2),
+                ctx.qk_scale,
+                HAS_ROPE=has_rope,
+                BLOCK_H=_QK_HEADS_PER_BLOCK,
+                HALF_D=head_dim // 2,
+                num_warps=4,
+            )
         return (
             dxq if ctx.needs_input_grad[0] else None,
             dxk if ctx.needs_input_grad[1] else None,
@@ -704,8 +583,6 @@ def can_use_fused_qk_norm_rope(
 ) -> bool:
     if (
         not muse_glimmer_fast_enabled()
-        or torch.compiler.is_compiling()
-        or torch.is_autocast_enabled("cuda")
         or not q_raw.is_cuda
         or k_raw.device != q_raw.device
         or q_raw.ndim != 4
@@ -716,6 +593,8 @@ def can_use_fused_qk_norm_rope(
         or q_raw.shape[3] != k_raw.shape[3]
         or q_raw.shape[3] not in _SUPPORTED_HEAD_DIMS
         or not (_is_plain_tensor(q_raw) and _is_plain_tensor(k_raw))
+        or torch.compiler.is_compiling()
+        or torch.is_autocast_enabled("cuda")
     ):
         return False
     if (cos is None) != (sin is None):
@@ -754,100 +633,127 @@ def fused_muse_qk_norm_rope(
 
 
 # ---------------------------------------------------------------------------
-# 4. Frozen-base LoRA combine with native F.dropout outside custom autograd
+# 4. Zero-z Native-Dropout Frozen-Base LoRA Combine
 # ---------------------------------------------------------------------------
 
 
+@triton.jit(do_not_specialize=["n_elem"])
+def _masked_scale_kernel(x_ptr, mask_ptr, out_ptr, inv_keep, n_elem: tl.int64, BLOCK: tl.constexpr):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    valid = offs < n_elem
+    m = tl.load(mask_ptr + offs, mask=valid, other=0) != 0
+    x = tl.load(x_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+    z = tl.where(m, (x * inv_keep).to(out_ptr.dtype.element_ty), tl.zeros([BLOCK], dtype=out_ptr.dtype.element_ty))
+    tl.store(out_ptr + offs, z, mask=valid)
+
+
+@triton.jit(do_not_specialize=["n_elem"])
+def _masked_scale_add_inplace_kernel(dx_ptr, dz_ptr, mask_ptr, inv_keep, n_elem: tl.int64, BLOCK: tl.constexpr):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    valid = offs < n_elem
+    m = tl.load(mask_ptr + offs, mask=valid, other=0) != 0
+    dx = tl.load(dx_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+    dz = tl.load(dz_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+    dz_scaled = tl.where(m, (dz * inv_keep).to(dx_ptr.dtype.element_ty).to(tl.float32), 0.0)
+    tl.store(dx_ptr + offs, (dx + dz_scaled).to(dx_ptr.dtype.element_ty), mask=valid)
+
+
 class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
-    """Computes ``F.linear(x, W, b) + scaling * (z @ A.T @ B.T)`` with in-place ``addmm_`` and scaled low-rank bwd."""
+    """Frozen-base LoRA linear with native ``aten::native_dropout`` RNG and zero saved ``z`` copy:
+    saves shared ``x_2d`` + 1-byte ``mask`` instead of duplicating ``z`` across Q/K/V and gate/up."""
 
     @staticmethod
     def forward(
         ctx,
         x: torch.Tensor,
-        z: torch.Tensor,
         base_w: torch.Tensor,
         base_b: torch.Tensor | None,
         lora_a: torch.Tensor,
         lora_b: torch.Tensor,
+        dropout_p: float,
         scaling: float,
-        same_input: bool,
+        training: bool,
     ) -> torch.Tensor:
         x_shape = x.shape
         in_features = x_shape[-1]
         x_2d = _ensure_contig(x).reshape(-1, in_features)
-        z_2d = x_2d if same_input else _ensure_contig(z).reshape(-1, in_features)
         out = F.linear(x_2d, base_w, base_b)
-        h = torch.mm(z_2d, lora_a.t())
+        if dropout_p > 0.0 and training:
+            # Exact same ATen CUDA kernel & Philox RNG advance as F.dropout(x, p, training=True).
+            z_2d, mask = torch.ops.aten.native_dropout(x_2d, dropout_p, True)
+            h = torch.mm(z_2d, lora_a.t())
+            del z_2d
+        else:
+            mask = None
+            h = torch.mm(x_2d, lora_a.t())
         out.addmm_(h, lora_b.t(), beta=1.0, alpha=scaling)
-        ctx.save_for_backward(z_2d, h, base_w, lora_a, lora_b)
+        ctx.save_for_backward(x_2d, mask, h, base_w, lora_a, lora_b)
         ctx.scaling = scaling
+        ctx.inv_keep = (1.0 / (1.0 - dropout_p)) if (mask is not None) else 1.0
         ctx.x_shape = x_shape
-        ctx.same_input = same_input
         return out.view(*x_shape[:-1], base_w.shape[0])
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        z_2d, h, base_w, lora_a, lora_b = ctx.saved_tensors
+        x_2d, mask, h, base_w, lora_a, lora_b = ctx.saved_tensors
         scaling = ctx.scaling
         x_shape = ctx.x_shape
         g = _ensure_contig(grad_out).reshape(-1, base_w.shape[0])
 
         need_dx = ctx.needs_input_grad[0]
-        need_dz = ctx.needs_input_grad[1]
-        need_da = ctx.needs_input_grad[4]
-        need_db = ctx.needs_input_grad[5]
+        need_da = ctx.needs_input_grad[3]
+        need_db = ctx.needs_input_grad[4]
 
         dx = torch.mm(g, base_w) if need_dx else None
-        dh_scaled = None
-        if need_dz or need_da:
-            dh_scaled = torch.mm(g, lora_b) * scaling
+        dh_scaled = torch.mm(g, lora_b) * scaling if (need_dx or need_da) else None
 
-        if ctx.same_input:
-            if dx is not None and dh_scaled is not None:
+        if need_dx and dh_scaled is not None:
+            assert dx is not None
+            if mask is None:
                 dx.addmm_(dh_scaled, lora_a)
-            elif dx is None and need_dz and dh_scaled is not None:
-                dx = torch.mm(dh_scaled, lora_a)
-            dz = None
-        else:
-            dz = torch.mm(dh_scaled, lora_a).view(x_shape) if (need_dz and dh_scaled is not None) else None
+            else:
+                dz = torch.mm(dh_scaled, lora_a)
+                n_elem = dx.numel()
+                if n_elem > 0:
+                    _masked_scale_add_inplace_kernel[(triton.cdiv(n_elem, _ELEM_BLOCK),)](
+                        dx, dz, mask, ctx.inv_keep, n_elem, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS
+                    )
+                del dz
 
-        da = torch.mm(dh_scaled.t(), z_2d) if (need_da and dh_scaled is not None) else None
+        if need_da and dh_scaled is not None:
+            if mask is None:
+                da = torch.mm(dh_scaled.t(), x_2d)
+            else:
+                z_2d = torch.empty_like(x_2d)
+                n_elem = x_2d.numel()
+                if n_elem > 0:
+                    _masked_scale_kernel[(triton.cdiv(n_elem, _ELEM_BLOCK),)](
+                        x_2d, mask, z_2d, ctx.inv_keep, n_elem, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS
+                    )
+                da = torch.mm(dh_scaled.t(), z_2d)
+                del z_2d
+        else:
+            da = None
+
         db = torch.mm(g.t(), h * scaling) if need_db else None
         return (
             dx.view(x_shape) if dx is not None else None,
-            dz,
             None,
             None,
             da,
             db,
             None,
             None,
+            None,
         )
 
 
 def _extract_eligible_lora(module: nn.Module, x: torch.Tensor):
-    """Return ``(base_w, base_b, lora_a_w, lora_b_w, dropout_p, scaling)`` if ``module`` fits the fused path."""
-    if (
-        not muse_glimmer_fast_enabled()
-        or torch.compiler.is_compiling()
-        or torch.is_autocast_enabled("cuda")
-        or not x.is_cuda
-        or not _is_plain_tensor(x)
-        or x.dtype not in _SUPPORTED_DTYPES
-    ):
+    """Fast check returning ``(base_w, base_b, lora_a_w, lora_b_w, dropout_p, scaling)`` if eligible."""
+    if _PeftLoraLinear is None or type(module) is not _PeftLoraLinear:
         return None
-    if not (
-        hasattr(module, "base_layer")
-        and hasattr(module, "active_adapters")
-        and hasattr(module, "lora_A")
-        and hasattr(module, "lora_B")
-        and hasattr(module, "lora_dropout")
-        and hasattr(module, "scaling")
-    ):
-        return None
-    if getattr(module, "disable_adapters", False) or getattr(module, "merged", False):
+    if module.disable_adapters or module.merged:
         return None
     active_adapters = module.active_adapters
     if len(active_adapters) != 1:
@@ -855,9 +761,7 @@ def _extract_eligible_lora(module: nn.Module, x: torch.Tensor):
     active = active_adapters[0]
     if active not in module.lora_A or active not in module.lora_B:
         return None
-    if getattr(module, "use_dora", {}).get(active, False):
-        return None
-    if getattr(module, "lora_variant", {}).get(active, None) is not None:
+    if module.use_dora.get(active, False) or getattr(module, "lora_variant", {}).get(active, None) is not None:
         return None
     base_layer = module.base_layer
     lora_a = module.lora_A[active]
@@ -871,9 +775,10 @@ def _extract_eligible_lora(module: nn.Module, x: torch.Tensor):
         or lora_b.bias is not None
     ):
         return None
-    if isinstance(dropout_mod, nn.Identity):
+    t_drop = type(dropout_mod)
+    if t_drop is nn.Identity:
         dropout_p = 0.0
-    elif type(dropout_mod) is nn.Dropout and not dropout_mod.inplace:
+    elif t_drop is nn.Dropout and not dropout_mod.inplace and dropout_mod.p < 1.0:
         dropout_p = float(dropout_mod.p)
     else:
         return None
@@ -900,30 +805,30 @@ def _extract_eligible_lora(module: nn.Module, x: torch.Tensor):
         and (base_b is None or (base_b.device == x.device and base_b.dtype == x.dtype))
     ):
         return None
-    if not (
-        _has_no_module_hooks(module)
-        and _has_no_module_hooks(base_layer)
-        and _has_no_module_hooks(lora_a)
-        and _has_no_module_hooks(lora_b)
-        and _has_no_module_hooks(dropout_mod)
+    if not _has_no_global_hooks() or any(
+        m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
+        for m in (module, base_layer, lora_a, lora_b, dropout_mod)
     ):
         return None
     return base_w, base_b, a_w, b_w, dropout_p, float(module.scaling[active])
 
 
 def fused_muse_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
-    """Fast frozen-base LoRA projection preserving native ``F.dropout`` RNG and exact adjoint; falls back cleanly."""
+    """Fast frozen-base LoRA projection preserving native ``aten::native_dropout`` RNG and exact adjoint."""
+    if (
+        not muse_glimmer_fast_enabled()
+        or not x.is_cuda
+        or not _is_plain_tensor(x)
+        or x.dtype not in _SUPPORTED_DTYPES
+        or torch.compiler.is_compiling()
+        or torch.is_autocast_enabled("cuda")
+    ):
+        return module(x)
     extracted = _extract_eligible_lora(module, x)
     if extracted is None:
         return module(x)
     base_w, base_b, a_w, b_w, dropout_p, scaling = extracted
-    if dropout_p > 0.0 and module.training:
-        z = F.dropout(x, p=dropout_p, training=True)
-        same_input = False
-    else:
-        z = x
-        same_input = True
-    return _FusedFrozenBaseLoraLinear.apply(x, z, base_w, base_b, a_w, b_w, scaling, same_input)
+    return _FusedFrozenBaseLoraLinear.apply(x, base_w, base_b, a_w, b_w, dropout_p, scaling, module.training)
 
 
 def warm_muse_ops_kernels(
@@ -932,7 +837,7 @@ def warm_muse_ops_kernels(
     head_dim: int = 128,
     dtype: torch.dtype = torch.bfloat16,
 ) -> None:
-    """Compile SwiGLU, sigmoid gate, and QK-Norm+RoPE/NoPE Triton kernels (fwd + bwd) without touching RNG."""
+    """Compile SwiGLU, sigmoid gate, masked-scale LoRA, and QK-Norm+RoPE/NoPE Triton kernels without touching RNG."""
     if device.type != "cuda" or not muse_glimmer_fast_enabled():
         return
     with (
@@ -948,10 +853,18 @@ def warm_muse_ops_kernels(
         a = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
         gr = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
         fused_muse_sigmoid_gate(a, gr).sum().backward()
-        # Also warm frozen-gate backward (NEED_DG=False) since self_attn.gate_proj is frozen under LoRA.
         a2 = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
         gr2 = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=False)
         fused_muse_sigmoid_gate(a2, gr2).sum().backward()
+
+        # Warm zero-z LoRA backward masked-scale kernels directly without touching training RNG.
+        buf_x = torch.zeros((2, 16), device=device, dtype=dtype)
+        buf_out = torch.zeros((2, 16), device=device, dtype=dtype)
+        buf_m = torch.ones((2, 16), device=device, dtype=torch.bool)
+        _masked_scale_kernel[(1,)](buf_x, buf_m, buf_out, 1.0 / 0.95, 32, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS)
+        _masked_scale_add_inplace_kernel[(1,)](
+            buf_out, buf_x, buf_m, 1.0 / 0.95, 32, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS
+        )
 
         if head_dim in _SUPPORTED_HEAD_DIMS:
             cos = torch.ones((1, 2, head_dim), device=device, dtype=dtype)

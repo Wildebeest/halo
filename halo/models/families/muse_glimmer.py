@@ -1,6 +1,6 @@
 """Muse Glimmer fast CUDA paths: fused Triton RMSNorm + residual sandwich, exact-bf16 SwiGLU,
-QK-Norm + Q-scale + RoPE/NoPE, sigmoid output gate, frozen-base LoRA addmm combine, and opt-in
-chunked softcapped linear cross-entropy with load-time kernel warm-up."""
+QK-Norm + Q-scale + RoPE/NoPE, sigmoid output gate, zero-z native-dropout LoRA combine, opt-in
+chunked softcapped linear CE, and adaptive whole/selective-MLP gradient checkpointing."""
 
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ import logging
 
 import torch
 import torch.nn as nn
+from transformers.activations import SiLUActivation
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, slice_logits_to_keep
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
+from halo.env import env_flag
 from halo.kernels.chunked_head_ce import (
     HALO_CHUNKED_CE_MARKER,
     chunked_head_ce_enabled,
@@ -35,9 +37,10 @@ from halo.kernels.muse_ops import (
     fused_muse_swiglu,
     warm_muse_ops_kernels,
 )
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import _declares_non_reentrant, patch_layer_forward
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kernel_warmups import register_kernel_warmup
+from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +52,18 @@ _UPSTREAM_DECODER_LAYER_FORWARD = modeling_muse_glimmer.MuseGlimmerTextDecoderLa
 _UPSTREAM_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerModel.forward
 _UPSTREAM_CAUSAL_LM_FORWARD = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration.forward
 
+_SILU_TYPES = (nn.SiLU, SiLUActivation)
+_GC_TARGET_FRACTION = 0.84
+_GC_HARD_CAP_FRACTION = 0.87
+_GC_SAFETY_MULT = 1.15
+_GC_FIXED_CUSHION_BYTES = 3 * (1024**3)
+
 _patched = False
+
+
+def muse_glimmer_adaptive_gc_enabled() -> bool:
+    """Whether single-GPU Muse Glimmer dynamically relaxes gradient checkpointing using live CUDA memory."""
+    return env_flag("HALO_MUSE_GLIMMER_ADAPTIVE_GC", True)
 
 
 def _is_stock_centered_norm(mod: nn.Module) -> bool:
@@ -89,7 +103,7 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     if (
         not muse_glimmer_fast_enabled()
         or not x.is_cuda
-        or type(self.act_fn) is not nn.SiLU
+        or not isinstance(self.act_fn, _SILU_TYPES)
         or not _has_no_module_hooks(self.act_fn)
     ):
         return _UPSTREAM_MLP_FORWARD(self, x)
@@ -124,7 +138,7 @@ def _attention_forward(
     k_raw = fused_muse_lora_linear(self.k_proj, hidden_states).view(hidden_shape)
     value_states = fused_muse_lora_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
 
-    cos, sin = (position_embeddings if position_embeddings is not None else (None, None))
+    cos, sin = position_embeddings if position_embeddings is not None else (None, None)
     if _is_stock_weightless_qk_norm(self.qk_norm) and can_use_fused_qk_norm_rope(q_raw, k_raw, cos, sin):
         q_out, k_out = fused_muse_qk_norm_rope(
             q_raw,
@@ -170,6 +184,78 @@ def _attention_forward(
     return attn_output, attn_weights
 
 
+def _run_decoder_layer_body(
+    layer,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.LongTensor | None,
+    cache,
+    kwargs: dict,
+    *,
+    checkpoint_attn_only: bool,
+) -> torch.Tensor:
+    residual = hidden_states
+
+    if checkpoint_attn_only:
+        ckpt_fn = layer._gradient_checkpointing_func
+
+        def _attn_sublayer(h: torch.Tensor) -> torch.Tensor:
+            normed = layer.input_layernorm(h)
+            attn_out, _ = layer.self_attn(
+                hidden_states=normed,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                **kwargs,
+            )
+            return attn_out
+
+        hidden_states = ckpt_fn(_attn_sublayer, hidden_states)
+    else:
+        hidden_states = layer.input_layernorm(hidden_states)
+        hidden_states, _ = layer.self_attn(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+
+    if _is_stock_centered_norm(layer.post_attention_layernorm) and _is_stock_centered_norm(
+        layer.pre_feedforward_layernorm
+    ):
+        residual, hidden_states = fused_post_norm_res_pre_norm(
+            residual,
+            hidden_states,
+            layer.post_attention_layernorm.weight,
+            layer.pre_feedforward_layernorm.weight,
+            layer.post_attention_layernorm.eps,
+            layer.pre_feedforward_layernorm.eps,
+        )
+    else:
+        hidden_states = layer.post_attention_layernorm(hidden_states)
+        residual = residual + hidden_states
+        hidden_states = layer.pre_feedforward_layernorm(residual)
+
+    hidden_states = layer.mlp(hidden_states)
+
+    if _is_stock_centered_norm(layer.post_feedforward_layernorm):
+        hidden_states = fused_post_norm_res_add(
+            residual,
+            hidden_states,
+            layer.post_feedforward_layernorm.weight,
+            layer.post_feedforward_layernorm.eps,
+        )
+    else:
+        hidden_states = layer.post_feedforward_layernorm(hidden_states)
+        hidden_states = residual + hidden_states
+
+    return hidden_states
+
+
 def _decoder_layer_forward(
     self,
     hidden_states: torch.Tensor,
@@ -190,48 +276,163 @@ def _decoder_layer_forward(
             **kwargs,
         )
 
-    residual = hidden_states
-    hidden_states = self.input_layernorm(hidden_states)
+    submode = getattr(self, "_halo_gc_submode", None)
+    if submode is not None and self.training and torch.is_grad_enabled():
+        hard_cap = getattr(self, "_halo_gc_hard_cap", 0)
+        est_bytes = getattr(self, "_halo_gc_est_bytes", 0)
+        if hard_cap > 0 and torch.cuda.memory_allocated(hidden_states.device) + est_bytes > hard_cap:
+            # Live host-counter safety valve: fall back to full-layer checkpointing to prevent OOM.
+            ckpt_fn = self._gradient_checkpointing_func
+            return ckpt_fn(
+                lambda h: _run_decoder_layer_body(
+                    self,
+                    h,
+                    position_embeddings,
+                    attention_mask,
+                    position_ids,
+                    cache,
+                    kwargs,
+                    checkpoint_attn_only=False,
+                ),
+                hidden_states,
+            )
+        return _run_decoder_layer_body(
+            self,
+            hidden_states,
+            position_embeddings,
+            attention_mask,
+            position_ids,
+            cache,
+            kwargs,
+            checkpoint_attn_only=(submode == "ckpt_attn_only"),
+        )
 
-    hidden_states, _ = self.self_attn(
-        hidden_states=hidden_states,
-        position_embeddings=position_embeddings,
-        attention_mask=attention_mask,
-        position_ids=position_ids,
-        cache=cache,
-        **kwargs,
+    return _run_decoder_layer_body(
+        self,
+        hidden_states,
+        position_embeddings,
+        attention_mask,
+        position_ids,
+        cache,
+        kwargs,
+        checkpoint_attn_only=False,
     )
 
-    if _is_stock_centered_norm(self.post_attention_layernorm) and _is_stock_centered_norm(
-        self.pre_feedforward_layernorm
+
+def _is_plain_non_reentrant_gc(layer: nn.Module) -> bool:
+    """True when ``layer`` checkpoints with standard non-reentrant torch.utils.checkpoint (no activation offload)."""
+    if not getattr(layer, "gradient_checkpointing", False):
+        return False
+    ckpt_fn = getattr(layer, "_gradient_checkpointing_func", None)
+    if ckpt_fn is None or not _declares_non_reentrant(ckpt_fn):
+        return False
+    # Offload wraps checkpoint with a context_fn kwarg; decline offload so host-offload policies stay intact.
+    fn = ckpt_fn
+    while (wrapped := getattr(fn, "__wrapped__", None)) is not None:
+        fn = wrapped
+    return getattr(fn, "keywords", {}).get("context_fn") is None
+
+
+def _plan_adaptive_gc_modes(model, inputs_embeds: torch.Tensor) -> tuple[list[str], int, list[int]] | None:
+    """Compute per-layer GC modes (``'none'``, ``'ckpt_attn_only'``, or ``'full'``) from live CUDA headroom.
+
+    Returns ``(modes, hard_cap_bytes, est_bytes_per_layer)`` or ``None`` if adaptive GC does not apply.
+    """
+    if (
+        not model.training
+        or not torch.is_grad_enabled()
+        or not muse_glimmer_adaptive_gc_enabled()
+        or not inputs_embeds.is_cuda
+        or not _is_plain_tensor(inputs_embeds)
+        or inputs_embeds.dtype != torch.bfloat16
+        or get_global_world_size() != 1
+        or torch.compiler.is_compiling()
+        or torch.is_autocast_enabled("cuda")
     ):
-        residual, hidden_states = fused_post_norm_res_pre_norm(
-            residual,
-            hidden_states,
-            self.post_attention_layernorm.weight,
-            self.pre_feedforward_layernorm.weight,
-            self.post_attention_layernorm.eps,
-            self.pre_feedforward_layernorm.eps,
-        )
-    else:
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        residual = residual + hidden_states
-        hidden_states = self.pre_feedforward_layernorm(residual)
+        return None
 
-    hidden_states = self.mlp(hidden_states)
+    lm = getattr(model, "language_model", None)
+    layers = getattr(lm, "layers", None)
+    if not layers:
+        return None
+    n_layers = len(layers)
+    decoder_cls = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
+    # Only relax when ALL layers are uniformly checkpointed (preserves explicit every_n_layers or disabled GC).
+    if not all(type(layer) is decoder_cls and _is_plain_non_reentrant_gc(layer) for layer in layers):
+        return None
 
-    if _is_stock_centered_norm(self.post_feedforward_layernorm):
-        hidden_states = fused_post_norm_res_add(
-            residual,
-            hidden_states,
-            self.post_feedforward_layernorm.weight,
-            self.post_feedforward_layernorm.eps,
-        )
-    else:
-        hidden_states = self.post_feedforward_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
+    device = inputs_embeds.device
+    total_bytes = torch.cuda.get_device_properties(device).total_memory
+    target_cap = int(total_bytes * _GC_TARGET_FRACTION)
+    hard_cap = int(total_bytes * _GC_HARD_CAP_FRACTION)
 
-    return hidden_states
+    # Cache static parameter/trainable byte sizes on the model instance once.
+    cached_sizes = getattr(model, "_halo_param_byte_sizes", None)
+    if cached_sizes is None:
+        total_p_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
+        train_p_bytes = sum(p.numel() * p.element_size() for p in model.parameters() if p.requires_grad)
+        cached_sizes = (total_p_bytes, train_p_bytes)
+        model._halo_param_byte_sizes = cached_sizes
+    total_p_bytes, train_p_bytes = cached_sizes
+
+    live_alloc = torch.cuda.memory_allocated(device)
+    # On step 1 (before first optimizer step), reserve memory for AdamW moments (up to ~6x trainable bf16 bytes).
+    opt_reserve = (6 * train_p_bytes) if live_alloc < total_p_bytes + 4 * train_p_bytes else 0
+
+    n_tokens = int(inputs_embeds.shape[0] * inputs_embeds.shape[1])
+    text_cfg = model.config.text_config
+    hidden = int(text_cfg.hidden_size)
+    inter = int(text_cfg.intermediate_size)
+    num_q = int(text_cfg.num_attention_heads)
+    num_kv = int(text_cfg.num_key_value_heads)
+    head_dim = int(getattr(text_cfg, "head_dim", hidden // num_q))
+    q_dim = num_q * head_dim
+    kv_dim = num_kv * head_dim
+
+    # Base checkpointed-step overhead: N boundary inputs + working tile (chunked head + 1-layer backward + FA4).
+    boundary_bytes = n_layers * n_tokens * hidden * 2
+    working_bytes = int(0.48 * (n_tokens / 1024.0) * (1024**3)) + _GC_FIXED_CUSHION_BYTES
+    base_est = live_alloc + opt_reserve + boundary_bytes + working_bytes
+    avail = max(0, target_cap - base_est)
+
+    # Incremental activation bytes saved when uncheckpointing MLP only vs full layer (with zero-z LoRA).
+    attn_bytes_per_tok = 9 * hidden + 13 * q_dim + 8 * kv_dim + 4 * num_q
+    mlp_bytes_per_tok = 6 * hidden + 7 * inter
+    cost_attn = int(_GC_SAFETY_MULT * n_tokens * attn_bytes_per_tok)
+    cost_mlp = int(_GC_SAFETY_MULT * n_tokens * mlp_bytes_per_tok)
+    cost_full = cost_attn + cost_mlp
+
+    if cost_full <= 0 or cost_mlp <= 0:
+        return None
+
+    if n_layers * cost_full <= avail:
+        modes = ["none"] * n_layers
+        est = [cost_full] * n_layers
+        return modes, hard_cap, est
+
+    if n_layers * cost_mlp <= avail:
+        modes = ["ckpt_attn_only"] * n_layers
+        est = [cost_mlp] * n_layers
+        surplus = avail - n_layers * cost_mlp
+        n_full = min(n_layers, surplus // max(cost_attn, 1))
+        if n_full > 0:
+            # Prioritize full-attention layers first because FA4 recompute scales quadratically with sequence length.
+            layer_types = getattr(text_cfg, "layer_types", ())
+            priority = [i for i in range(n_layers) if i < len(layer_types) and layer_types[i] == "full_attention"]
+            priority += [i for i in range(n_layers) if i not in set(priority)]
+            for idx in priority[:n_full]:
+                modes[idx] = "none"
+                est[idx] = cost_full
+        return modes, hard_cap, est
+
+    n_mlp = min(n_layers, avail // cost_mlp)
+    modes = ["full"] * n_layers
+    est = [0] * n_layers
+    if n_mlp > 0:
+        for idx in range(n_mlp):
+            modes[idx] = "ckpt_attn_only"
+            est[idx] = cost_mlp
+    return modes, hard_cap, est
 
 
 def _model_forward(
@@ -249,7 +450,7 @@ def _model_forward(
     mm_encoder_outputs=None,
     **kwargs,
 ):
-    # Pure-text CUDA fast path: avoid cloning input_ids + masked index_put_ by using torch.where.
+    # Pure-text CUDA fast path: avoid cloning input_ids + masked index_put_ and apply adaptive GC when eligible.
     if (
         muse_glimmer_fast_enabled()
         and inputs_embeds is None
@@ -264,15 +465,46 @@ def _model_forward(
         multimodal_mask = (input_ids == self.config.image_token_id) | (input_ids == self.config.video_token_id)
         llm_input_ids = torch.where(multimodal_mask, 0, input_ids)
         inputs_embeds = self.get_input_embeddings()(llm_input_ids)
-        outputs = self.language_model(
-            input_ids=None,
-            position_ids=position_ids,
-            attention_mask=attention_mask,
-            cache=cache,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            **kwargs,
-        )
+
+        gc_plan = _plan_adaptive_gc_modes(self, inputs_embeds)
+        if gc_plan is not None:
+            modes, hard_cap, est_list = gc_plan
+            layers = self.language_model.layers
+            try:
+                for layer, mode, est in zip(layers, modes, est_list, strict=True):
+                    if mode == "full":
+                        layer.gradient_checkpointing = True
+                        layer._halo_gc_submode = None
+                    else:
+                        layer.gradient_checkpointing = False
+                        layer._halo_gc_submode = mode
+                        layer._halo_gc_hard_cap = hard_cap
+                        layer._halo_gc_est_bytes = est
+                outputs = self.language_model(
+                    input_ids=None,
+                    position_ids=position_ids,
+                    attention_mask=attention_mask,
+                    cache=cache,
+                    inputs_embeds=inputs_embeds,
+                    use_cache=use_cache,
+                    **kwargs,
+                )
+            finally:
+                for layer in layers:
+                    layer.gradient_checkpointing = True
+                    layer._halo_gc_submode = None
+                    layer._halo_gc_hard_cap = 0
+                    layer._halo_gc_est_bytes = 0
+        else:
+            outputs = self.language_model(
+                input_ids=None,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
         return modeling_muse_glimmer.MuseGlimmerModelOutputWithPast(
             **outputs, image_outputs=None, video_outputs=None
         )
@@ -407,7 +639,6 @@ def _causal_lm_forward(
             out.halo_loss_metrics = (res.correct_tokens, res.entropy_sum, res.valid_tokens)
         return out
 
-    # Fallback without re-running the backbone if the head or hidden states are ineligible.
     hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
     logits = self.lm_head(hidden_states)
     logits = logits * self.config.text_config.output_multiplier
@@ -448,7 +679,6 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
     text_cfg = base.config.text_config
     hidden_size = int(text_cfg.hidden_size)
     head_dim = int(getattr(text_cfg, "head_dim", hidden_size // text_cfg.num_attention_heads))
-    # Check whether any norm weight is trainable (full fine-tuning vs frozen LoRA).
     norm_trainable = any(
         p.requires_grad
         for m in base.modules()

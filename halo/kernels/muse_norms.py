@@ -24,9 +24,7 @@ def muse_glimmer_fast_enabled() -> bool:
 
 def _is_plain_tensor(tensor: torch.Tensor) -> bool:
     t = type(tensor)
-    if t is torch.Tensor:
-        return True
-    return t is torch.nn.Parameter and type(tensor.data) is torch.Tensor
+    return t is torch.Tensor or (t is torch.nn.Parameter and type(tensor.data) is torch.Tensor)
 
 
 def _num_warps_for_block(block_d: int) -> int:
@@ -40,11 +38,16 @@ def _num_warps_for_block(block_d: int) -> int:
 def _as_2d_rows(tensor: torch.Tensor) -> torch.Tensor:
     t = tensor.resolve_neg() if tensor.is_neg() else tensor
     dim = t.shape[-1]
-    n_rows = math.prod(t.shape[:-1])
-    try:
-        flat = t.view(n_rows, dim)
-    except RuntimeError:
-        flat = t.reshape(n_rows, dim)
+    if t.ndim == 2:
+        flat = t
+    elif t.ndim == 3 and t.is_contiguous():
+        flat = t.view(t.shape[0] * t.shape[1], dim)
+    else:
+        n_rows = math.prod(t.shape[:-1])
+        try:
+            flat = t.view(n_rows, dim)
+        except RuntimeError:
+            flat = t.reshape(n_rows, dim)
     if flat.stride(-1) != 1:
         flat = flat.contiguous()
     return flat
@@ -53,10 +56,10 @@ def _as_2d_rows(tensor: torch.Tensor) -> torch.Tensor:
 def _can_use_norm_kernel(*tensors: torch.Tensor | None, dim: int) -> bool:
     if (
         not muse_glimmer_fast_enabled()
-        or torch.compiler.is_compiling()
-        or torch.is_autocast_enabled("cuda")
         or dim <= 0
         or dim > _MAX_SINGLE_PASS_D
+        or torch.compiler.is_compiling()
+        or torch.is_autocast_enabled("cuda")
     ):
         return False
     device = None
@@ -72,7 +75,8 @@ def _can_use_norm_kernel(*tensors: torch.Tensor | None, dim: int) -> bool:
     return device is not None
 
 
-@triton.jit(do_not_specialize=["n_rows", "dim", "stride_x", "stride_y"])
+# Specialize on dim and strides (constant per model, e.g. 6656 = 52*128) so Triton emits 128-bit vectorized loads.
+@triton.jit(do_not_specialize=["n_rows"])
 def _rms_norm_fwd_kernel(
     x_ptr,
     w_ptr,
@@ -103,7 +107,7 @@ def _rms_norm_fwd_kernel(
     tl.store(y_ptr + row * stride_y + cols, out.to(y_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "dim", "stride_x", "stride_dy", "stride_dx"])
+@triton.jit(do_not_specialize=["n_rows"])
 def _rms_norm_bwd_kernel(
     dy_ptr,
     x_ptr,
@@ -144,7 +148,7 @@ def _rms_norm_bwd_kernel(
     tl.store(dx_ptr + row * stride_dx + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "dim", "stride_res", "stride_x", "stride_out"])
+@triton.jit(do_not_specialize=["n_rows"])
 def _post_norm_res_add_fwd_kernel(
     res_ptr,
     x_ptr,
@@ -175,9 +179,7 @@ def _post_norm_res_add_fwd_kernel(
     tl.store(out_ptr + row * stride_out + cols, out, mask=mask)
 
 
-@triton.jit(
-    do_not_specialize=["n_rows", "dim", "stride_res", "stride_x", "stride_mid", "stride_pre"]
-)
+@triton.jit(do_not_specialize=["n_rows"])
 def _post_norm_res_pre_norm_fwd_kernel(
     res_ptr,
     x_ptr,
@@ -220,18 +222,7 @@ def _post_norm_res_pre_norm_fwd_kernel(
     tl.store(pre_ptr + row * stride_pre + cols, pre, mask=mask)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "n_rows",
-        "dim",
-        "stride_x",
-        "stride_mid",
-        "stride_dmid",
-        "stride_dpre",
-        "stride_dres",
-        "stride_dx",
-    ]
-)
+@triton.jit(do_not_specialize=["n_rows"])
 def _post_norm_res_pre_norm_bwd_kernel(
     dmid_ptr,
     dpre_ptr,
@@ -312,24 +303,23 @@ class _FusedMuseRMSNorm(torch.autograd.Function):
         rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         block_d = triton.next_power_of_2(dim)
         has_weight = weight is not None
-        w_1d = weight.contiguous() if has_weight else x_2d
+        w_1d = weight if (has_weight and weight.is_contiguous()) else (weight.contiguous() if has_weight else x_2d)
         if n_rows > 0:
-            with torch.cuda.device(x.device):
-                _rms_norm_fwd_kernel[(n_rows,)](
-                    x_2d,
-                    w_1d,
-                    y,
-                    rstd,
-                    n_rows,
-                    dim,
-                    x_2d.stride(0),
-                    y.stride(0),
-                    float(eps),
-                    HAS_WEIGHT=has_weight,
-                    CENTERED=centered,
-                    BLOCK_D=block_d,
-                    num_warps=_num_warps_for_block(block_d),
-                )
+            _rms_norm_fwd_kernel[(n_rows,)](
+                x_2d,
+                w_1d,
+                y,
+                rstd,
+                n_rows,
+                dim,
+                x_2d.stride(0),
+                y.stride(0),
+                float(eps),
+                HAS_WEIGHT=has_weight,
+                CENTERED=centered,
+                BLOCK_D=block_d,
+                num_warps=_num_warps_for_block(block_d),
+            )
         ctx.save_for_backward(x_2d, w_1d if has_weight else None, rstd)
         ctx.shape = shape
         ctx.centered = centered
@@ -349,26 +339,25 @@ class _FusedMuseRMSNorm(torch.autograd.Function):
         )
         block_d = triton.next_power_of_2(dim)
         if n_rows > 0:
-            with torch.cuda.device(x_2d.device):
-                _rms_norm_bwd_kernel[(n_rows,)](
-                    dy_2d,
-                    x_2d,
-                    w_1d if ctx.has_weight else x_2d,
-                    rstd,
-                    dx,
-                    dw_partial,
-                    n_rows,
-                    dim,
-                    x_2d.stride(0),
-                    dy_2d.stride(0),
-                    dx.stride(0),
-                    HAS_WEIGHT=ctx.has_weight,
-                    CENTERED=ctx.centered,
-                    COMPUTE_DW=compute_dw,
-                    DW_GROUPS=_DW_GROUPS,
-                    BLOCK_D=block_d,
-                    num_warps=_num_warps_for_block(block_d),
-                )
+            _rms_norm_bwd_kernel[(n_rows,)](
+                dy_2d,
+                x_2d,
+                w_1d if ctx.has_weight else x_2d,
+                rstd,
+                dx,
+                dw_partial,
+                n_rows,
+                dim,
+                x_2d.stride(0),
+                dy_2d.stride(0),
+                dx.stride(0),
+                HAS_WEIGHT=ctx.has_weight,
+                CENTERED=ctx.centered,
+                COMPUTE_DW=compute_dw,
+                DW_GROUPS=_DW_GROUPS,
+                BLOCK_D=block_d,
+                num_warps=_num_warps_for_block(block_d),
+            )
         dw = dw_partial.sum(dim=0).to(w_1d.dtype) if compute_dw else None
         return dx.view(ctx.shape), dw, None, None
 
@@ -381,28 +370,27 @@ class _FusedPostNormResAdd(torch.autograd.Function):
         shape = x.shape
         res_2d = _as_2d_rows(residual)
         x_2d = _as_2d_rows(x)
-        w_1d = weight.contiguous()
+        w_1d = weight if weight.is_contiguous() else weight.contiguous()
         n_rows, dim = x_2d.shape
         out = torch.empty((n_rows, dim), device=x.device, dtype=x.dtype)
         rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         block_d = triton.next_power_of_2(dim)
         if n_rows > 0:
-            with torch.cuda.device(x.device):
-                _post_norm_res_add_fwd_kernel[(n_rows,)](
-                    res_2d,
-                    x_2d,
-                    w_1d,
-                    out,
-                    rstd,
-                    n_rows,
-                    dim,
-                    res_2d.stride(0),
-                    x_2d.stride(0),
-                    out.stride(0),
-                    float(eps),
-                    BLOCK_D=block_d,
-                    num_warps=_num_warps_for_block(block_d),
-                )
+            _post_norm_res_add_fwd_kernel[(n_rows,)](
+                res_2d,
+                x_2d,
+                w_1d,
+                out,
+                rstd,
+                n_rows,
+                dim,
+                res_2d.stride(0),
+                x_2d.stride(0),
+                out.stride(0),
+                float(eps),
+                BLOCK_D=block_d,
+                num_warps=_num_warps_for_block(block_d),
+            )
         ctx.save_for_backward(x_2d, w_1d, rstd)
         ctx.shape = shape
         return out.view(shape)
@@ -420,26 +408,25 @@ class _FusedPostNormResAdd(torch.autograd.Function):
         )
         block_d = triton.next_power_of_2(dim)
         if n_rows > 0:
-            with torch.cuda.device(x_2d.device):
-                _rms_norm_bwd_kernel[(n_rows,)](
-                    dy_2d,
-                    x_2d,
-                    w_1d,
-                    rstd,
-                    dx,
-                    dw_partial,
-                    n_rows,
-                    dim,
-                    x_2d.stride(0),
-                    dy_2d.stride(0),
-                    dx.stride(0),
-                    HAS_WEIGHT=True,
-                    CENTERED=True,
-                    COMPUTE_DW=compute_dw,
-                    DW_GROUPS=_DW_GROUPS,
-                    BLOCK_D=block_d,
-                    num_warps=_num_warps_for_block(block_d),
-                )
+            _rms_norm_bwd_kernel[(n_rows,)](
+                dy_2d,
+                x_2d,
+                w_1d,
+                rstd,
+                dx,
+                dw_partial,
+                n_rows,
+                dim,
+                x_2d.stride(0),
+                dy_2d.stride(0),
+                dx.stride(0),
+                HAS_WEIGHT=True,
+                CENTERED=True,
+                COMPUTE_DW=compute_dw,
+                DW_GROUPS=_DW_GROUPS,
+                BLOCK_D=block_d,
+                num_warps=_num_warps_for_block(block_d),
+            )
         dw = dw_partial.sum(dim=0).to(w_1d.dtype) if compute_dw else None
         dres = grad_out if ctx.needs_input_grad[0] else None
         return dres, dx.view(ctx.shape), dw, None
@@ -459,8 +446,8 @@ class _FusedPostNormResPreNorm(torch.autograd.Function):
         shape = x.shape
         res_2d = _as_2d_rows(residual)
         x_2d = _as_2d_rows(x)
-        wp = w_post.contiguous()
-        wr = w_pre.contiguous()
+        wp = w_post if w_post.is_contiguous() else w_post.contiguous()
+        wr = w_pre if w_pre.is_contiguous() else w_pre.contiguous()
         n_rows, dim = x_2d.shape
         mid = torch.empty((n_rows, dim), device=x.device, dtype=x.dtype)
         pre = torch.empty((n_rows, dim), device=x.device, dtype=x.dtype)
@@ -468,27 +455,26 @@ class _FusedPostNormResPreNorm(torch.autograd.Function):
         rstd_pre = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         block_d = triton.next_power_of_2(dim)
         if n_rows > 0:
-            with torch.cuda.device(x.device):
-                _post_norm_res_pre_norm_fwd_kernel[(n_rows,)](
-                    res_2d,
-                    x_2d,
-                    wp,
-                    wr,
-                    mid,
-                    pre,
-                    rstd_post,
-                    rstd_pre,
-                    n_rows,
-                    dim,
-                    res_2d.stride(0),
-                    x_2d.stride(0),
-                    mid.stride(0),
-                    pre.stride(0),
-                    float(eps_post),
-                    float(eps_pre),
-                    BLOCK_D=block_d,
-                    num_warps=_num_warps_for_block(block_d),
-                )
+            _post_norm_res_pre_norm_fwd_kernel[(n_rows,)](
+                res_2d,
+                x_2d,
+                wp,
+                wr,
+                mid,
+                pre,
+                rstd_post,
+                rstd_pre,
+                n_rows,
+                dim,
+                res_2d.stride(0),
+                x_2d.stride(0),
+                mid.stride(0),
+                pre.stride(0),
+                float(eps_post),
+                float(eps_pre),
+                BLOCK_D=block_d,
+                num_warps=_num_warps_for_block(block_d),
+            )
         ctx.save_for_backward(x_2d, mid, wp, wr, rstd_post, rstd_pre)
         ctx.shape = shape
         return mid.view(shape), pre.view(shape)
@@ -516,36 +502,35 @@ class _FusedPostNormResPreNorm(torch.autograd.Function):
         )
         block_d = triton.next_power_of_2(dim)
         if n_rows > 0:
-            with torch.cuda.device(x_2d.device):
-                _post_norm_res_pre_norm_bwd_kernel[(n_rows,)](
-                    dmid_2d,
-                    dpre_2d,
-                    x_2d,
-                    mid_2d,
-                    wp,
-                    wr,
-                    rstd_post,
-                    rstd_pre,
-                    dres,
-                    dx,
-                    dw_post_partial,
-                    dw_pre_partial,
-                    n_rows,
-                    dim,
-                    x_2d.stride(0),
-                    mid_2d.stride(0),
-                    dmid_2d.stride(0),
-                    dpre_2d.stride(0),
-                    dres.stride(0),
-                    dx.stride(0),
-                    HAS_DMID=has_dmid,
-                    HAS_DPRE=has_dpre,
-                    COMPUTE_DW_POST=compute_dw_post,
-                    COMPUTE_DW_PRE=compute_dw_pre,
-                    DW_GROUPS=_DW_GROUPS,
-                    BLOCK_D=block_d,
-                    num_warps=_num_warps_for_block(block_d),
-                )
+            _post_norm_res_pre_norm_bwd_kernel[(n_rows,)](
+                dmid_2d,
+                dpre_2d,
+                x_2d,
+                mid_2d,
+                wp,
+                wr,
+                rstd_post,
+                rstd_pre,
+                dres,
+                dx,
+                dw_post_partial,
+                dw_pre_partial,
+                n_rows,
+                dim,
+                x_2d.stride(0),
+                mid_2d.stride(0),
+                dmid_2d.stride(0),
+                dpre_2d.stride(0),
+                dres.stride(0),
+                dx.stride(0),
+                HAS_DMID=has_dmid,
+                HAS_DPRE=has_dpre,
+                COMPUTE_DW_POST=compute_dw_post,
+                COMPUTE_DW_PRE=compute_dw_pre,
+                DW_GROUPS=_DW_GROUPS,
+                BLOCK_D=block_d,
+                num_warps=_num_warps_for_block(block_d),
+            )
         dw_post = dw_post_partial.sum(dim=0).to(wp.dtype) if compute_dw_post else None
         dw_pre = dw_pre_partial.sum(dim=0).to(wr.dtype) if compute_dw_pre else None
         return (
@@ -643,7 +628,6 @@ def warm_muse_norm_kernels(
         torch.inference_mode(False),
         torch.enable_grad(),
     ):
-        # Standalone centered, standard, and weightless norms at hidden_size (e.g. 6656) and head_dim (e.g. 128).
         for dim in sorted({hidden_size, head_dim}):
             if dim <= 0 or dim > _MAX_SINGLE_PASS_D:
                 continue

@@ -14,6 +14,7 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 from trl.trainer.utils import entropy_from_logits
 
+import halo.models.families.muse_glimmer as mg_mod
 from halo.env import env_pinned
 from halo.kernels.chunked_head_ce import chunked_softcapped_linear_ce
 from halo.kernels.muse_norms import (
@@ -380,10 +381,6 @@ def test_end_to_end_patched_tiny_muse_glimmer_lora_two_steps_and_save_reload():
     # Save and reload adapter onto fresh base model, confirm identical eval output.
     with tempfile.TemporaryDirectory() as tmpdir:
         model_fus.save_pretrained(tmpdir)
-        reloaded_base = copy.deepcopy(tiny_family_model(family)).to(device="cuda", dtype=torch.bfloat16)
-        reloaded_base.load_state_dict(model_fus.base_model.model.state_dict(), strict=False)
-        reloaded_base.config._attn_implementation = reloaded_base.config.text_config._attn_implementation = "sdpa"
-        # Compare using the exact same underlying base weights.
         fresh_base = copy.deepcopy(model_fus.get_base_model())
         reloaded = PeftModel.from_pretrained(fresh_base, tmpdir, is_trainable=True).to(
             device="cuda", dtype=torch.bfloat16
@@ -394,6 +391,67 @@ def test_end_to_end_patched_tiny_muse_glimmer_lora_two_steps_and_save_reload():
             o1 = model_fus(input_ids=input_ids, use_cache=False).logits
             o2 = reloaded(input_ids=input_ids, use_cache=False).logits
         torch.testing.assert_close(o2, o1, atol=1e-4, rtol=1e-4)
+
+
+def test_selective_attn_only_gc_matches_full_gc_and_rng_state():
+    """Verify adaptive/selective-MLP checkpointing preserves bit-identical RNG state and 2-step parity vs full GC."""
+    apply_muse_glimmer_patches()
+    torch.manual_seed(11)
+    family = TINY_DENSE_FAMILIES["muse_glimmer"]
+    base = tiny_family_model(family).to(device="cuda", dtype=torch.bfloat16)
+    base.config._attn_implementation = base.config.text_config._attn_implementation = "sdpa"
+    lora_cfg = LoraConfig(
+        r=8,
+        lora_alpha=16,
+        lora_dropout=0.05,
+        target_modules=r".*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))",
+    )
+    m_full = get_peft_model(base, lora_cfg).to(device="cuda", dtype=torch.bfloat16)
+    m_sel = copy.deepcopy(m_full)
+    m_full.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    m_sel.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    opt_full = torch.optim.AdamW([p for p in m_full.parameters() if p.requires_grad], lr=1e-3)
+    opt_sel = torch.optim.AdamW([p for p in m_sel.parameters() if p.requires_grad], lr=1e-3)
+    vocab = base.config.text_config.vocab_size
+    input_ids = torch.randint(0, vocab, (2, 16), device="cuda")
+    labels = input_ids.clone()
+    labels[:, :4] = -100
+
+    rng0 = torch.cuda.get_rng_state()
+    losses_full = []
+    with env_pinned("HALO_MUSE_GLIMMER_ADAPTIVE_GC", "0"):
+        for _ in range(2):
+            opt_full.zero_grad()
+            out = m_full(input_ids=input_ids, labels=labels, use_cache=False, skip_logits=True)
+            out.loss.backward()
+            opt_full.step()
+            losses_full.append(out.loss.item())
+    rng_after_full = torch.cuda.get_rng_state()
+
+    # Force selective ckpt_attn_only on half the layers and none on the other half via monkeypatch of planner.
+    n_layers = len(m_sel.base_model.model.model.language_model.layers)
+    modes = ["ckpt_attn_only" if i % 2 == 0 else "none" for i in range(n_layers)]
+    orig_plan = mg_mod._plan_adaptive_gc_modes
+    mg_mod._plan_adaptive_gc_modes = lambda _m, _e: (modes, 1 << 60, [0] * n_layers)
+    try:
+        torch.cuda.set_rng_state(rng0)
+        losses_sel = []
+        for _ in range(2):
+            opt_sel.zero_grad()
+            out = m_sel(input_ids=input_ids, labels=labels, use_cache=False, skip_logits=True)
+            out.loss.backward()
+            opt_sel.step()
+            losses_sel.append(out.loss.item())
+        rng_after_sel = torch.cuda.get_rng_state()
+    finally:
+        mg_mod._plan_adaptive_gc_modes = orig_plan
+
+    assert torch.equal(rng_after_sel, rng_after_full)
+    # All layers must have gradient_checkpointing cleanly restored to True after forward.
+    assert all(layer.gradient_checkpointing for layer in m_sel.base_model.model.model.language_model.layers)
+    for lf, ls in zip(losses_full, losses_sel, strict=True):
+        assert abs(ls - lf) < 1e-4, f"selective={ls} vs full={lf}"
 
 
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels", partial_state=False)
@@ -415,6 +473,7 @@ def run(ctx) -> dict:
         "end_to_end_tiny_muse_glimmer_lora",
         test_end_to_end_patched_tiny_muse_glimmer_lora_two_steps_and_save_reload,
     )
+    record_check(checks, "selective_attn_only_gc_rng_and_parity", test_selective_attn_only_gc_matches_full_gc_and_rng_state)
     return {"checks": checks}
 
 
