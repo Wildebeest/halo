@@ -53,10 +53,10 @@ _UPSTREAM_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerModel.forward
 _UPSTREAM_CAUSAL_LM_FORWARD = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration.forward
 
 _SILU_TYPES = (nn.SiLU, SiLUActivation)
-_GC_TARGET_FRACTION = 0.84
-_GC_HARD_CAP_FRACTION = 0.87
-_GC_SAFETY_MULT = 1.15
-_GC_FIXED_CUSHION_BYTES = 3 * (1024**3)
+_GC_TARGET_FRACTION = 0.90
+_GC_HARD_CAP_FRACTION = 0.92
+_GC_SAFETY_MULT = 1.08
+_GC_FIXED_CUSHION_BYTES = 2 * (1024**3)
 
 _patched = False
 

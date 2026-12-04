@@ -12,7 +12,7 @@ from torch.autograd.function import once_differentiable
 
 from halo.kernels.muse_norms import _is_plain_tensor, muse_glimmer_fast_enabled
 
-_ELEM_BLOCK = 2048
+_ELEM_BLOCK = 4096
 _ELEM_WARPS = 8
 _MAX_GRID_X = (1 << 31) - 1
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -54,32 +54,50 @@ def _ensure_contig(t: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit(do_not_specialize=["n_elem"])
-def _muse_swiglu_fwd_kernel(gate_ptr, up_ptr, out_ptr, n_elem: tl.int64, BLOCK: tl.constexpr):
+def _muse_swiglu_fwd_kernel(
+    gate_ptr, up_ptr, out_ptr, n_elem: tl.int64, BLOCK: tl.constexpr, IS_ALIGNED: tl.constexpr
+):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elem
-    g = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    u = tl.load(up_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    if IS_ALIGNED:
+        g = tl.load(gate_ptr + offs).to(tl.float32)
+        u = tl.load(up_ptr + offs).to(tl.float32)
+    else:
+        mask = offs < n_elem
+        g = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(up_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     a = (g * tl.sigmoid(g)).to(out_ptr.dtype.element_ty).to(tl.float32)
     out = (a * u).to(out_ptr.dtype.element_ty)
-    tl.store(out_ptr + offs, out, mask=mask)
+    if IS_ALIGNED:
+        tl.store(out_ptr + offs, out)
+    else:
+        tl.store(out_ptr + offs, out, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_elem"])
 def _muse_swiglu_bwd_kernel(
-    gate_ptr, up_ptr, dout_ptr, dgate_ptr, dup_ptr, n_elem: tl.int64, BLOCK: tl.constexpr
+    gate_ptr, up_ptr, dout_ptr, dgate_ptr, dup_ptr, n_elem: tl.int64, BLOCK: tl.constexpr, IS_ALIGNED: tl.constexpr
 ):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elem
-    g = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    u = tl.load(up_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    if IS_ALIGNED:
+        g = tl.load(gate_ptr + offs).to(tl.float32)
+        u = tl.load(up_ptr + offs).to(tl.float32)
+        dout = tl.load(dout_ptr + offs).to(tl.float32)
+    else:
+        mask = offs < n_elem
+        g = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(up_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     sig = tl.sigmoid(g)
     a = (g * sig).to(dgate_ptr.dtype.element_ty).to(tl.float32)
     dup = (dout * a).to(dup_ptr.dtype.element_ty)
     da = (dout * u).to(dgate_ptr.dtype.element_ty).to(tl.float32)
     dgate = (da * (sig * (1.0 + g * (1.0 - sig)))).to(dgate_ptr.dtype.element_ty)
-    tl.store(dgate_ptr + offs, dgate, mask=mask)
-    tl.store(dup_ptr + offs, dup, mask=mask)
+    if IS_ALIGNED:
+        tl.store(dgate_ptr + offs, dgate)
+        tl.store(dup_ptr + offs, dup)
+    else:
+        tl.store(dgate_ptr + offs, dgate, mask=mask)
+        tl.store(dup_ptr + offs, dup, mask=mask)
 
 
 class _FusedMuseSwiGLU(torch.autograd.Function):
@@ -91,7 +109,7 @@ class _FusedMuseSwiGLU(torch.autograd.Function):
         n_elem = g.numel()
         if n_elem > 0:
             _muse_swiglu_fwd_kernel[(triton.cdiv(n_elem, _ELEM_BLOCK),)](
-                g, u, out, n_elem, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS
+                g, u, out, n_elem, BLOCK=_ELEM_BLOCK, IS_ALIGNED=(n_elem % _ELEM_BLOCK == 0), num_warps=_ELEM_WARPS
             )
         ctx.save_for_backward(g, u)
         return out
@@ -106,7 +124,15 @@ class _FusedMuseSwiGLU(torch.autograd.Function):
         n_elem = g.numel()
         if n_elem > 0:
             _muse_swiglu_bwd_kernel[(triton.cdiv(n_elem, _ELEM_BLOCK),)](
-                g, u, dout, dgate, dup, n_elem, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS
+                g,
+                u,
+                dout,
+                dgate,
+                dup,
+                n_elem,
+                BLOCK=_ELEM_BLOCK,
+                IS_ALIGNED=(n_elem % _ELEM_BLOCK == 0),
+                num_warps=_ELEM_WARPS,
             )
         return (
             dgate if ctx.needs_input_grad[0] else None,
@@ -138,15 +164,25 @@ def fused_muse_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit(do_not_specialize=["n_elem"])
-def _muse_sigmoid_gate_fwd_kernel(a_ptr, g_ptr, out_ptr, sig_ptr, n_elem: tl.int64, BLOCK: tl.constexpr):
+def _muse_sigmoid_gate_fwd_kernel(
+    a_ptr, g_ptr, out_ptr, sig_ptr, n_elem: tl.int64, BLOCK: tl.constexpr, IS_ALIGNED: tl.constexpr
+):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elem
-    a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    if IS_ALIGNED:
+        a = tl.load(a_ptr + offs).to(tl.float32)
+        g = tl.load(g_ptr + offs).to(tl.float32)
+    else:
+        mask = offs < n_elem
+        a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     s_cast = tl.sigmoid(g).to(sig_ptr.dtype.element_ty)
-    tl.store(sig_ptr + offs, s_cast, mask=mask)
     out = (a * s_cast.to(tl.float32)).to(out_ptr.dtype.element_ty)
-    tl.store(out_ptr + offs, out, mask=mask)
+    if IS_ALIGNED:
+        tl.store(sig_ptr + offs, s_cast)
+        tl.store(out_ptr + offs, out)
+    else:
+        tl.store(sig_ptr + offs, s_cast, mask=mask)
+        tl.store(out_ptr + offs, out, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_elem"])
@@ -160,19 +196,30 @@ def _muse_sigmoid_gate_bwd_kernel(
     NEED_DA: tl.constexpr,
     NEED_DG: tl.constexpr,
     BLOCK: tl.constexpr,
+    IS_ALIGNED: tl.constexpr,
 ):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elem
-    s = tl.load(sig_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    if IS_ALIGNED:
+        s = tl.load(sig_ptr + offs).to(tl.float32)
+        dout = tl.load(dout_ptr + offs).to(tl.float32)
+    else:
+        mask = offs < n_elem
+        s = tl.load(sig_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     if NEED_DA:
         da = (dout * s).to(da_ptr.dtype.element_ty)
-        tl.store(da_ptr + offs, da, mask=mask)
+        if IS_ALIGNED:
+            tl.store(da_ptr + offs, da)
+        else:
+            tl.store(da_ptr + offs, da, mask=mask)
     if NEED_DG:
-        a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        a = tl.load(a_ptr + offs).to(tl.float32) if IS_ALIGNED else tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         ds = (dout * a).to(dg_ptr.dtype.element_ty).to(tl.float32)
         dg = (ds * (s * (1.0 - s))).to(dg_ptr.dtype.element_ty)
-        tl.store(dg_ptr + offs, dg, mask=mask)
+        if IS_ALIGNED:
+            tl.store(dg_ptr + offs, dg)
+        else:
+            tl.store(dg_ptr + offs, dg, mask=mask)
 
 
 class _FusedMuseSigmoidGate(torch.autograd.Function):
@@ -185,7 +232,7 @@ class _FusedMuseSigmoidGate(torch.autograd.Function):
         n_elem = a.numel()
         if n_elem > 0:
             _muse_sigmoid_gate_fwd_kernel[(triton.cdiv(n_elem, _ELEM_BLOCK),)](
-                a, g, out, sig, n_elem, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS
+                a, g, out, sig, n_elem, BLOCK=_ELEM_BLOCK, IS_ALIGNED=(n_elem % _ELEM_BLOCK == 0), num_warps=_ELEM_WARPS
             )
         ctx.save_for_backward(a, sig)
         return out
@@ -213,6 +260,7 @@ class _FusedMuseSigmoidGate(torch.autograd.Function):
                 NEED_DA=need_da,
                 NEED_DG=need_dg,
                 BLOCK=_ELEM_BLOCK,
+                IS_ALIGNED=(n_elem % _ELEM_BLOCK == 0),
                 num_warps=_ELEM_WARPS,
             )
         return da if need_da else None, dg if need_dg else None
@@ -638,24 +686,44 @@ def fused_muse_qk_norm_rope(
 
 
 @triton.jit(do_not_specialize=["n_elem"])
-def _masked_scale_kernel(x_ptr, mask_ptr, out_ptr, inv_keep, n_elem: tl.int64, BLOCK: tl.constexpr):
+def _masked_scale_kernel(
+    x_ptr, mask_ptr, out_ptr, inv_keep, n_elem: tl.int64, BLOCK: tl.constexpr, IS_ALIGNED: tl.constexpr
+):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    valid = offs < n_elem
-    m = tl.load(mask_ptr + offs, mask=valid, other=0) != 0
-    x = tl.load(x_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+    if IS_ALIGNED:
+        m = tl.load(mask_ptr + offs) != 0
+        x = tl.load(x_ptr + offs).to(tl.float32)
+    else:
+        valid = offs < n_elem
+        m = tl.load(mask_ptr + offs, mask=valid, other=0) != 0
+        x = tl.load(x_ptr + offs, mask=valid, other=0.0).to(tl.float32)
     z = tl.where(m, (x * inv_keep).to(out_ptr.dtype.element_ty), tl.zeros([BLOCK], dtype=out_ptr.dtype.element_ty))
-    tl.store(out_ptr + offs, z, mask=valid)
+    if IS_ALIGNED:
+        tl.store(out_ptr + offs, z)
+    else:
+        tl.store(out_ptr + offs, z, mask=valid)
 
 
 @triton.jit(do_not_specialize=["n_elem"])
-def _masked_scale_add_inplace_kernel(dx_ptr, dz_ptr, mask_ptr, inv_keep, n_elem: tl.int64, BLOCK: tl.constexpr):
+def _masked_scale_add_inplace_kernel(
+    dx_ptr, dz_ptr, mask_ptr, inv_keep, n_elem: tl.int64, BLOCK: tl.constexpr, IS_ALIGNED: tl.constexpr
+):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    valid = offs < n_elem
-    m = tl.load(mask_ptr + offs, mask=valid, other=0) != 0
-    dx = tl.load(dx_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    dz = tl.load(dz_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+    if IS_ALIGNED:
+        m = tl.load(mask_ptr + offs) != 0
+        dx = tl.load(dx_ptr + offs).to(tl.float32)
+        dz = tl.load(dz_ptr + offs).to(tl.float32)
+    else:
+        valid = offs < n_elem
+        m = tl.load(mask_ptr + offs, mask=valid, other=0) != 0
+        dx = tl.load(dx_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+        dz = tl.load(dz_ptr + offs, mask=valid, other=0.0).to(tl.float32)
     dz_scaled = tl.where(m, (dz * inv_keep).to(dx_ptr.dtype.element_ty).to(tl.float32), 0.0)
-    tl.store(dx_ptr + offs, (dx + dz_scaled).to(dx_ptr.dtype.element_ty), mask=valid)
+    out = (dx + dz_scaled).to(dx_ptr.dtype.element_ty)
+    if IS_ALIGNED:
+        tl.store(dx_ptr + offs, out)
+    else:
+        tl.store(dx_ptr + offs, out, mask=valid)
 
 
 class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
@@ -717,7 +785,14 @@ class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
                 n_elem = dx.numel()
                 if n_elem > 0:
                     _masked_scale_add_inplace_kernel[(triton.cdiv(n_elem, _ELEM_BLOCK),)](
-                        dx, dz, mask, ctx.inv_keep, n_elem, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS
+                        dx,
+                        dz,
+                        mask,
+                        ctx.inv_keep,
+                        n_elem,
+                        BLOCK=_ELEM_BLOCK,
+                        IS_ALIGNED=(n_elem % _ELEM_BLOCK == 0),
+                        num_warps=_ELEM_WARPS,
                     )
                 del dz
 
@@ -729,7 +804,14 @@ class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
                 n_elem = x_2d.numel()
                 if n_elem > 0:
                     _masked_scale_kernel[(triton.cdiv(n_elem, _ELEM_BLOCK),)](
-                        x_2d, mask, z_2d, ctx.inv_keep, n_elem, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS
+                        x_2d,
+                        mask,
+                        z_2d,
+                        ctx.inv_keep,
+                        n_elem,
+                        BLOCK=_ELEM_BLOCK,
+                        IS_ALIGNED=(n_elem % _ELEM_BLOCK == 0),
+                        num_warps=_ELEM_WARPS,
                     )
                 da = torch.mm(dh_scaled.t(), z_2d)
                 del z_2d
@@ -846,25 +928,36 @@ def warm_muse_ops_kernels(
         torch.inference_mode(False),
         torch.enable_grad(),
     ):
-        g = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
-        u = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
-        fused_muse_swiglu(g, u).sum().backward()
+        # Warm both aligned (multiple of _ELEM_BLOCK) and tail variants for all 1D Triton ops without touching RNG.
+        for n_el in (32, _ELEM_BLOCK):
+            g = torch.zeros((n_el,), device=device, dtype=dtype, requires_grad=True)
+            u = torch.zeros((n_el,), device=device, dtype=dtype, requires_grad=True)
+            fused_muse_swiglu(g, u).sum().backward()
 
-        a = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
-        gr = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
-        fused_muse_sigmoid_gate(a, gr).sum().backward()
-        a2 = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
-        gr2 = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=False)
-        fused_muse_sigmoid_gate(a2, gr2).sum().backward()
+            a = torch.zeros((n_el,), device=device, dtype=dtype, requires_grad=True)
+            gr = torch.zeros((n_el,), device=device, dtype=dtype, requires_grad=True)
+            fused_muse_sigmoid_gate(a, gr).sum().backward()
+            a2 = torch.zeros((n_el,), device=device, dtype=dtype, requires_grad=True)
+            gr2 = torch.zeros((n_el,), device=device, dtype=dtype, requires_grad=False)
+            fused_muse_sigmoid_gate(a2, gr2).sum().backward()
 
-        # Warm zero-z LoRA backward masked-scale kernels directly without touching training RNG.
-        buf_x = torch.zeros((2, 16), device=device, dtype=dtype)
-        buf_out = torch.zeros((2, 16), device=device, dtype=dtype)
-        buf_m = torch.ones((2, 16), device=device, dtype=torch.bool)
-        _masked_scale_kernel[(1,)](buf_x, buf_m, buf_out, 1.0 / 0.95, 32, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS)
-        _masked_scale_add_inplace_kernel[(1,)](
-            buf_out, buf_x, buf_m, 1.0 / 0.95, 32, BLOCK=_ELEM_BLOCK, num_warps=_ELEM_WARPS
-        )
+            buf_x = torch.zeros((n_el,), device=device, dtype=dtype)
+            buf_out = torch.zeros((n_el,), device=device, dtype=dtype)
+            buf_m = torch.ones((n_el,), device=device, dtype=torch.bool)
+            is_aligned = n_el % _ELEM_BLOCK == 0
+            _masked_scale_kernel[(1,)](
+                buf_x, buf_m, buf_out, 1.0 / 0.95, n_el, BLOCK=_ELEM_BLOCK, IS_ALIGNED=is_aligned, num_warps=_ELEM_WARPS
+            )
+            _masked_scale_add_inplace_kernel[(1,)](
+                buf_out,
+                buf_x,
+                buf_m,
+                1.0 / 0.95,
+                n_el,
+                BLOCK=_ELEM_BLOCK,
+                IS_ALIGNED=is_aligned,
+                num_warps=_ELEM_WARPS,
+            )
 
         if head_dim in _SUPPORTED_HEAD_DIMS:
             cos = torch.ones((1, 2, head_dim), device=device, dtype=dtype)
