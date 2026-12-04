@@ -22,7 +22,7 @@ def muse_glimmer_fast_enabled() -> bool:
     return env_flag("HALO_MUSE_GLIMMER_FAST", True)
 
 
-def _is_plain_tensor(tensor: torch.Tensor) -> bool:
+def is_plain_tensor(tensor: torch.Tensor) -> bool:
     t = type(tensor)
     return t is torch.Tensor or (t is torch.nn.Parameter and type(tensor.data) is torch.Tensor)
 
@@ -66,7 +66,7 @@ def _can_use_norm_kernel(*tensors: torch.Tensor | None, dim: int) -> bool:
     for t in tensors:
         if t is None:
             continue
-        if not t.is_cuda or not _is_plain_tensor(t) or t.dtype not in _SUPPORTED_DTYPES:
+        if not t.is_cuda or not is_plain_tensor(t) or t.dtype not in _SUPPORTED_DTYPES:
             return False
         if device is None:
             device = t.device
@@ -443,6 +443,7 @@ class _FusedPostNormResPreNorm(torch.autograd.Function):
         eps_post: float,
         eps_pre: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
         shape = x.shape
         res_2d = _as_2d_rows(residual)
         x_2d = _as_2d_rows(x)
@@ -557,17 +558,31 @@ def _eager_muse_rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: floa
     return out.type_as(x)
 
 
+def _det_trainable_blocked(*weights: torch.Tensor | None) -> bool:
+    """Fall back to deterministic eager backward when atomic_add weight gradients would violate deterministic mode."""
+    return torch.are_deterministic_algorithms_enabled() and any(
+        w is not None and w.requires_grad for w in weights
+    )
+
+
 def fused_centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """Muse Glimmer centered RMSNorm: ``((x * rsqrt(mean(x^2)+eps)) * (1 + w)).to(x.dtype)``."""
-    if not _can_use_norm_kernel(x, weight, dim=x.shape[-1]) or weight.ndim != 1 or weight.shape[0] != x.shape[-1]:
+    if (
+        not _can_use_norm_kernel(x, weight, dim=x.shape[-1])
+        or _det_trainable_blocked(weight)
+        or weight.ndim != 1
+        or weight.shape[0] != x.shape[-1]
+    ):
         return _eager_centered_rms_norm(x, weight, eps)
     return _FusedMuseRMSNorm.apply(x, weight, float(eps), True)
 
 
 def fused_muse_rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
     """Muse Glimmer standard or weightless RMSNorm in fp32 stats, cast back to ``x.dtype``."""
-    if not _can_use_norm_kernel(x, weight, dim=x.shape[-1]) or (
-        weight is not None and (weight.ndim != 1 or weight.shape[0] != x.shape[-1])
+    if (
+        not _can_use_norm_kernel(x, weight, dim=x.shape[-1])
+        or _det_trainable_blocked(weight)
+        or (weight is not None and (weight.ndim != 1 or weight.shape[0] != x.shape[-1]))
     ):
         return _eager_muse_rms_norm(x, weight, eps)
     return _FusedMuseRMSNorm.apply(x, weight, float(eps), False)
@@ -579,6 +594,7 @@ def fused_post_norm_res_add(
     """``residual + centered_rms_norm(x, weight, eps)`` with exact bf16 branch rounding before add."""
     if (
         not _can_use_norm_kernel(residual, x, weight, dim=x.shape[-1])
+        or _det_trainable_blocked(weight)
         or residual.shape != x.shape
         or residual.dtype != x.dtype
         or weight.ndim != 1
@@ -599,6 +615,7 @@ def fused_post_norm_res_pre_norm(
     """``mid = residual + centered_rms_norm(x, w_post, eps_post); pre = centered_rms_norm(mid, w_pre, eps_pre)``."""
     if (
         not _can_use_norm_kernel(residual, x, w_post, w_pre, dim=x.shape[-1])
+        or _det_trainable_blocked(w_post, w_pre)
         or residual.shape != x.shape
         or residual.dtype != x.dtype
         or w_post.ndim != 1
@@ -617,11 +634,12 @@ def warm_muse_norm_kernels(
     hidden_size: int,
     head_dim: int,
     dtype: torch.dtype = torch.bfloat16,
-    weight_requires_grad: bool = False,
+    weight_requires_grad: bool | None = None,
 ) -> None:
-    """Compile all Muse Glimmer norm Triton kernels (fwd + bwd) at load time without advancing training RNG."""
+    """Compile all Muse Glimmer norm Triton kernels (fwd + bwd, frozen + trainable) without advancing RNG."""
     if device.type != "cuda" or not muse_glimmer_fast_enabled():
         return
+    grad_modes = (False, True) if weight_requires_grad is None else (bool(weight_requires_grad),)
     with (
         torch.cuda.device(device),
         torch.autocast("cuda", enabled=False),
@@ -635,23 +653,29 @@ def warm_muse_norm_kernels(
             fused_muse_rms_norm(x, None, 1e-5).sum().backward()
             x.grad = None
 
-            w = torch.zeros((dim,), device=device, dtype=dtype, requires_grad=weight_requires_grad)
-            fused_centered_rms_norm(x, w, 1e-5).sum().backward()
-            x.grad = None
-            w.grad = None
+            for w_grad in grad_modes:
+                if w_grad and torch.are_deterministic_algorithms_enabled():
+                    continue
+                w = torch.zeros((dim,), device=device, dtype=dtype, requires_grad=w_grad)
+                fused_centered_rms_norm(x, w, 1e-5).sum().backward()
+                x.grad = None
+                w.grad = None
 
-            fused_muse_rms_norm(x, w, 1e-5).sum().backward()
-            x.grad = None
-            w.grad = None
+                fused_muse_rms_norm(x, w, 1e-5).sum().backward()
+                x.grad = None
+                w.grad = None
 
         if 0 < hidden_size <= _MAX_SINGLE_PASS_D:
             res = torch.zeros((2, hidden_size), device=device, dtype=dtype, requires_grad=True)
             x = torch.zeros((2, hidden_size), device=device, dtype=dtype, requires_grad=True)
-            wp = torch.zeros((hidden_size,), device=device, dtype=dtype, requires_grad=weight_requires_grad)
-            wr = torch.zeros((hidden_size,), device=device, dtype=dtype, requires_grad=weight_requires_grad)
-            fused_post_norm_res_add(res, x, wp, 1e-8).sum().backward()
-            res.grad = x.grad = wp.grad = None
+            for w_grad in grad_modes:
+                if w_grad and torch.are_deterministic_algorithms_enabled():
+                    continue
+                wp = torch.zeros((hidden_size,), device=device, dtype=dtype, requires_grad=w_grad)
+                wr = torch.zeros((hidden_size,), device=device, dtype=dtype, requires_grad=w_grad)
+                fused_post_norm_res_add(res, x, wp, 1e-8).sum().backward()
+                res.grad = x.grad = wp.grad = None
 
-            mid, pre = fused_post_norm_res_pre_norm(res, x, wp, wr, 1e-8, 1e-5)
-            (mid.sum() + pre.sum()).backward()
-            res.grad = x.grad = wp.grad = wr.grad = None
+                mid, pre = fused_post_norm_res_pre_norm(res, x, wp, wr, 1e-8, 1e-5)
+                (mid.sum() + pre.sum()).backward()
+                res.grad = x.grad = wp.grad = wr.grad = None

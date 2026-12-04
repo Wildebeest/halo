@@ -10,12 +10,14 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.muse_norms import _is_plain_tensor, muse_glimmer_fast_enabled
+from halo.kernels.fused_glu import fused_glu_enabled
+from halo.kernels.muse_norms import is_plain_tensor, muse_glimmer_fast_enabled
 
 _ELEM_BLOCK = 4096
 _ELEM_WARPS = 8
 _MAX_GRID_X = (1 << 31) - 1
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_LORA_DTYPES = (torch.bfloat16, torch.float32)
 _QK_HEADS_PER_BLOCK = 4
 _SUPPORTED_HEAD_DIMS = (16, 32, 64, 128, 256)
 
@@ -35,7 +37,7 @@ def _has_no_global_hooks() -> bool:
     )
 
 
-def _has_no_module_hooks(mod: nn.Module) -> bool:
+def has_no_module_hooks(mod: nn.Module) -> bool:
     return (
         not (mod._forward_hooks or mod._forward_pre_hooks or mod._backward_hooks or mod._backward_pre_hooks)
         and _has_no_global_hooks()
@@ -144,12 +146,13 @@ def fused_muse_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     """Fused ``F.silu(gate) * up`` preserving eager bf16/fp16 rounding and saving only ``(gate, up)``."""
     if (
         not muse_glimmer_fast_enabled()
+        or not fused_glu_enabled()
         or not gate.is_cuda
         or up.device != gate.device
         or gate.dtype != up.dtype
         or gate.dtype not in _SUPPORTED_DTYPES
         or gate.shape != up.shape
-        or not (_is_plain_tensor(gate) and _is_plain_tensor(up))
+        or not (is_plain_tensor(gate) and is_plain_tensor(up))
         or torch.compiler.is_compiling()
         or torch.is_autocast_enabled("cuda")
         or triton.cdiv(gate.numel(), _ELEM_BLOCK) > _MAX_GRID_X
@@ -275,7 +278,7 @@ def fused_muse_sigmoid_gate(attn_output: torch.Tensor, gate_raw: torch.Tensor) -
         or attn_output.dtype != gate_raw.dtype
         or attn_output.dtype not in _SUPPORTED_DTYPES
         or attn_output.shape != gate_raw.shape
-        or not (_is_plain_tensor(attn_output) and _is_plain_tensor(gate_raw))
+        or not (is_plain_tensor(attn_output) and is_plain_tensor(gate_raw))
         or torch.compiler.is_compiling()
         or torch.is_autocast_enabled("cuda")
         or triton.cdiv(attn_output.numel(), _ELEM_BLOCK) > _MAX_GRID_X
@@ -503,6 +506,7 @@ class _FusedMuseQKNormRoPE(torch.autograd.Function):
         eps: float,
         qk_scale: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
         q = _ensure_contig(q_raw)
         k = _ensure_contig(k_raw)
         batch_size, seq_len, num_q_heads, head_dim = q.shape
@@ -556,18 +560,20 @@ class _FusedMuseQKNormRoPE(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None):
         q, k, qrstd, krstd, cos_t, sin_t = ctx.saved_tensors
-        if grad_q is None and grad_k is None:
+        need_dq = grad_q is not None and ctx.needs_input_grad[0]
+        need_dk = grad_k is not None and ctx.needs_input_grad[1]
+        if not need_dq and not need_dk:
             return None, None, None, None, None, None
-        dq = (
-            torch.zeros_like(q)
-            if grad_q is None
-            else (grad_q.contiguous() if grad_q.stride(-1) != 1 or grad_q.is_neg() else grad_q)
-        )
-        dk = (
-            torch.zeros_like(k)
-            if grad_k is None
-            else (grad_k.contiguous() if grad_k.stride(-1) != 1 or grad_k.is_neg() else grad_k)
-        )
+
+        def _prep_grad(g: torch.Tensor | None, ref: torch.Tensor) -> torch.Tensor:
+            if g is None:
+                return torch.zeros_like(ref)
+            if g.is_neg():
+                g = g.resolve_neg()
+            return g.contiguous() if g.stride(-1) != 1 else g
+
+        dq = _prep_grad(grad_q if need_dq else None, q)
+        dk = _prep_grad(grad_k if need_dk else None, k)
         batch_size, seq_len, num_q_heads, head_dim = q.shape
         num_kv_heads = k.shape[2]
         dxq = torch.empty_like(q)
@@ -614,8 +620,8 @@ class _FusedMuseQKNormRoPE(torch.autograd.Function):
                 num_warps=4,
             )
         return (
-            dxq if ctx.needs_input_grad[0] else None,
-            dxk if ctx.needs_input_grad[1] else None,
+            dxq if need_dq else None,
+            dxk if need_dk else None,
             None,
             None,
             None,
@@ -640,7 +646,7 @@ def can_use_fused_qk_norm_rope(
         or q_raw.shape[:2] != k_raw.shape[:2]
         or q_raw.shape[3] != k_raw.shape[3]
         or q_raw.shape[3] not in _SUPPORTED_HEAD_DIMS
-        or not (_is_plain_tensor(q_raw) and _is_plain_tensor(k_raw))
+        or not (is_plain_tensor(q_raw) and is_plain_tensor(k_raw))
         or torch.compiler.is_compiling()
         or torch.is_autocast_enabled("cuda")
     ):
@@ -653,18 +659,46 @@ def can_use_fused_qk_norm_rope(
             not cos.is_cuda
             or sin.device != q_raw.device
             or cos.device != q_raw.device
+            or cos.dtype != q_raw.dtype
+            or sin.dtype != q_raw.dtype
             or cos.ndim != 3
             or sin.ndim != 3
             or cos.shape != sin.shape
             or cos.shape[0] not in (1, q_raw.shape[0])
             or cos.shape[1] != q_raw.shape[1]
             or cos.shape[2] != q_raw.shape[3]
-            or not (_is_plain_tensor(cos) and _is_plain_tensor(sin))
+            or not (is_plain_tensor(cos) and is_plain_tensor(sin))
             or cos.requires_grad
             or sin.requires_grad
         ):
             return False
     return True
+
+
+def _eager_qk_norm_rope(
+    q_raw: torch.Tensor,
+    k_raw: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    *,
+    eps: float,
+    qk_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    def _norm(t: torch.Tensor) -> torch.Tensor:
+        tf = t.float()
+        return (tf * torch.pow(tf.pow(2).mean(-1, keepdim=True) + eps, -0.5)).type_as(t)
+
+    q_out = _norm(q_raw) * qk_scale
+    k_out = _norm(k_raw)
+    if cos is not None and sin is not None:
+        c = cos.unsqueeze(2)
+        s = sin.unsqueeze(2)
+        half = q_out.shape[-1] // 2
+        q_rot = torch.cat((-q_out[..., half:], q_out[..., :half]), dim=-1)
+        k_rot = torch.cat((-k_out[..., half:], k_out[..., :half]), dim=-1)
+        q_out = (q_out * c) + (q_rot * s)
+        k_out = (k_out * c) + (k_rot * s)
+    return q_out, k_out
 
 
 def fused_muse_qk_norm_rope(
@@ -677,6 +711,8 @@ def fused_muse_qk_norm_rope(
     qk_scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused QK weightless RMSNorm + Q-only ``qk_scale`` + optional RoPE on ``[B, S, H, D]`` tensors."""
+    if not can_use_fused_qk_norm_rope(q_raw, k_raw, cos, sin):
+        return _eager_qk_norm_rope(q_raw, k_raw, cos, sin, eps=eps, qk_scale=qk_scale)
     return _FusedMuseQKNormRoPE.apply(q_raw, k_raw, cos, sin, float(eps), float(qk_scale))
 
 
@@ -832,7 +868,7 @@ class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
 
 
 def _extract_eligible_lora(module: nn.Module, x: torch.Tensor):
-    """Fast check returning ``(base_w, base_b, lora_a_w, lora_b_w, dropout_p, scaling)`` if eligible."""
+    """Fast check returning ``(base_w, base_b, lora_a_w, lora_b_w, dropout_p, dropout_training, scaling)``."""
     if _PeftLoraLinear is None or type(module) is not _PeftLoraLinear:
         return None
     if module.disable_adapters or module.merged:
@@ -860,9 +896,14 @@ def _extract_eligible_lora(module: nn.Module, x: torch.Tensor):
     t_drop = type(dropout_mod)
     if t_drop is nn.Identity:
         dropout_p = 0.0
+        dropout_training = False
     elif t_drop is nn.Dropout and not dropout_mod.inplace and dropout_mod.p < 1.0:
         dropout_p = float(dropout_mod.p)
+        dropout_training = bool(dropout_mod.training)
     else:
+        return None
+    # Preserve exact ATen Philox element mapping for stochastic dropout by requiring contiguous input layout.
+    if dropout_p > 0.0 and dropout_training and (not x.is_contiguous() or x.is_neg()):
         return None
     base_w = base_layer.weight
     base_b = base_layer.bias
@@ -871,10 +912,10 @@ def _extract_eligible_lora(module: nn.Module, x: torch.Tensor):
     if base_w.requires_grad or (base_b is not None and base_b.requires_grad):
         return None
     if not (
-        _is_plain_tensor(base_w)
-        and (base_b is None or _is_plain_tensor(base_b))
-        and _is_plain_tensor(a_w)
-        and _is_plain_tensor(b_w)
+        is_plain_tensor(base_w)
+        and (base_b is None or is_plain_tensor(base_b))
+        and is_plain_tensor(a_w)
+        and is_plain_tensor(b_w)
     ):
         return None
     if not (
@@ -888,11 +929,15 @@ def _extract_eligible_lora(module: nn.Module, x: torch.Tensor):
     ):
         return None
     if not _has_no_global_hooks() or any(
-        m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
+        "forward" in m.__dict__
+        or m._forward_hooks
+        or m._forward_pre_hooks
+        or m._backward_hooks
+        or m._backward_pre_hooks
         for m in (module, base_layer, lora_a, lora_b, dropout_mod)
     ):
         return None
-    return base_w, base_b, a_w, b_w, dropout_p, float(module.scaling[active])
+    return base_w, base_b, a_w, b_w, dropout_p, dropout_training, float(module.scaling[active])
 
 
 def fused_muse_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -900,8 +945,8 @@ def fused_muse_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
     if (
         not muse_glimmer_fast_enabled()
         or not x.is_cuda
-        or not _is_plain_tensor(x)
-        or x.dtype not in _SUPPORTED_DTYPES
+        or not is_plain_tensor(x)
+        or x.dtype not in _LORA_DTYPES
         or torch.compiler.is_compiling()
         or torch.is_autocast_enabled("cuda")
     ):
@@ -909,19 +954,22 @@ def fused_muse_lora_linear(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
     extracted = _extract_eligible_lora(module, x)
     if extracted is None:
         return module(x)
-    base_w, base_b, a_w, b_w, dropout_p, scaling = extracted
-    return _FusedFrozenBaseLoraLinear.apply(x, base_w, base_b, a_w, b_w, dropout_p, scaling, module.training)
+    base_w, base_b, a_w, b_w, dropout_p, dropout_training, scaling = extracted
+    return _FusedFrozenBaseLoraLinear.apply(x, base_w, base_b, a_w, b_w, dropout_p, scaling, dropout_training)
 
 
 def warm_muse_ops_kernels(
     *,
     device: torch.device,
     head_dim: int = 128,
+    num_q_heads: int = 32,
+    num_kv_heads: int = 2,
     dtype: torch.dtype = torch.bfloat16,
 ) -> None:
     """Compile SwiGLU, sigmoid gate, masked-scale LoRA, and QK-Norm+RoPE/NoPE Triton kernels without touching RNG."""
     if device.type != "cuda" or not muse_glimmer_fast_enabled():
         return
+    warm_glu = fused_glu_enabled()
     with (
         torch.cuda.device(device),
         torch.autocast("cuda", enabled=False),
@@ -930,9 +978,10 @@ def warm_muse_ops_kernels(
     ):
         # Warm both aligned (multiple of _ELEM_BLOCK) and tail variants for all 1D Triton ops without touching RNG.
         for n_el in (32, _ELEM_BLOCK):
-            g = torch.zeros((n_el,), device=device, dtype=dtype, requires_grad=True)
-            u = torch.zeros((n_el,), device=device, dtype=dtype, requires_grad=True)
-            fused_muse_swiglu(g, u).sum().backward()
+            if warm_glu:
+                g = torch.zeros((n_el,), device=device, dtype=dtype, requires_grad=True)
+                u = torch.zeros((n_el,), device=device, dtype=dtype, requires_grad=True)
+                fused_muse_swiglu(g, u).sum().backward()
 
             a = torch.zeros((n_el,), device=device, dtype=dtype, requires_grad=True)
             gr = torch.zeros((n_el,), device=device, dtype=dtype, requires_grad=True)
@@ -959,12 +1008,12 @@ def warm_muse_ops_kernels(
                 num_warps=_ELEM_WARPS,
             )
 
-        if head_dim in _SUPPORTED_HEAD_DIMS:
+        if head_dim in _SUPPORTED_HEAD_DIMS and num_q_heads > 0 and num_kv_heads > 0:
             cos = torch.ones((1, 2, head_dim), device=device, dtype=dtype)
             sin = torch.zeros((1, 2, head_dim), device=device, dtype=dtype)
             for use_rope in (True, False):
-                q = torch.zeros((1, 2, 4, head_dim), device=device, dtype=dtype, requires_grad=True)
-                k = torch.zeros((1, 2, 2, head_dim), device=device, dtype=dtype, requires_grad=True)
+                q = torch.zeros((1, 2, num_q_heads, head_dim), device=device, dtype=dtype, requires_grad=True)
+                k = torch.zeros((1, 2, num_kv_heads, head_dim), device=device, dtype=dtype, requires_grad=True)
                 oq, ok = fused_muse_qk_norm_rope(
                     q, k, cos if use_rope else None, sin if use_rope else None, eps=1e-5, qk_scale=3.87
                 )

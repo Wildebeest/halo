@@ -170,11 +170,12 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             # No num_items_in_batch: per-token loss scaling is wrong under CP.
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
         else:
-            self._add_trl_forward_inputs(inputs, prediction_loss_only, return_outputs=return_outputs)
-            tree_plan = inputs.get(TREE_ATTENTION_KEY)
+            forward_inputs = dict(inputs)
+            self._add_trl_forward_inputs(forward_inputs, prediction_loss_only, return_outputs=return_outputs)
+            tree_plan = forward_inputs.get(TREE_ATTENTION_KEY)
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
                 loss, outputs = Trainer.compute_loss(
-                    self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+                    self, model, forward_inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
                 )
             loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
         training = self.model.training
@@ -209,15 +210,14 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             and self.label_smoother is None
             and self.compute_loss_func is None
         ):
-            if not inputs.get("skip_logits"):
+            if "skip_logits" not in inputs:
                 inputs["skip_logits"] = (
-                    (self.model.training and not return_outputs)
-                    or self.args.prediction_loss_only
-                    or (
-                        not return_outputs
-                        and self.compute_metrics is None
-                        and self.preprocess_logits_for_metrics is None
-                        and prediction_loss_only is not False
+                    not return_outputs
+                    and prediction_loss_only is not False
+                    and (
+                        self.model.training
+                        or self.args.prediction_loss_only
+                        or (self.compute_metrics is None and self.preprocess_logits_for_metrics is None)
                     )
                 )
             inputs["return_token_accuracy"] = True

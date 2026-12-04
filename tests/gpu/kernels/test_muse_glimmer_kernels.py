@@ -378,11 +378,19 @@ def test_end_to_end_patched_tiny_muse_glimmer_lora_two_steps_and_save_reload():
     direct = model_fus(input_ids=input_ids, labels=labels, use_cache=False)
     assert direct.logits is not None and direct.logits.shape == (2, 16, vocab)
 
-    # Save and reload adapter onto fresh base model, confirm identical eval output.
+    # Save and reload adapter onto a PRISTINE base model (no prior PEFT injection), verify eval logits + 1 resumed step.
     with tempfile.TemporaryDirectory() as tmpdir:
         model_fus.save_pretrained(tmpdir)
-        fresh_base = copy.deepcopy(model_fus.get_base_model())
-        reloaded = PeftModel.from_pretrained(fresh_base, tmpdir, is_trainable=True).to(
+        pristine_base = tiny_family_model(family).to(device="cuda", dtype=torch.bfloat16)
+        pristine_base.config._attn_implementation = pristine_base.config.text_config._attn_implementation = "sdpa"
+        # Copy the exact base weights (stripping PEFT base_layer prefix) onto the pristine model.
+        base_sd = {
+            k.replace("base_model.model.", "").replace(".base_layer.", "."): v
+            for k, v in model_fus.state_dict().items()
+            if "lora_" not in k
+        }
+        pristine_base.load_state_dict(base_sd, strict=True)
+        reloaded = PeftModel.from_pretrained(pristine_base, tmpdir, is_trainable=True).to(
             device="cuda", dtype=torch.bfloat16
         )
         model_fus.eval()
@@ -391,6 +399,41 @@ def test_end_to_end_patched_tiny_muse_glimmer_lora_two_steps_and_save_reload():
             o1 = model_fus(input_ids=input_ids, use_cache=False).logits
             o2 = reloaded(input_ids=input_ids, use_cache=False).logits
         torch.testing.assert_close(o2, o1, atol=1e-4, rtol=1e-4)
+
+        # Confirm one resumed training step matches between model_fus and reloaded.
+        model_fus.train()
+        reloaded.train()
+        r_opt1 = torch.optim.AdamW([p for p in model_fus.parameters() if p.requires_grad], lr=1e-3)
+        r_opt2 = torch.optim.AdamW([p for p in reloaded.parameters() if p.requires_grad], lr=1e-3)
+        rng_r = torch.cuda.get_rng_state()
+        r_opt1.zero_grad()
+        l1 = model_fus(input_ids=input_ids, labels=labels, use_cache=False, skip_logits=True).loss
+        l1.backward()
+        r_opt1.step()
+        torch.cuda.set_rng_state(rng_r)
+        r_opt2.zero_grad()
+        l2 = reloaded(input_ids=input_ids, labels=labels, use_cache=False, skip_logits=True).loss
+        l2.backward()
+        r_opt2.step()
+        assert abs(l1.item() - l2.item()) < 1e-4
+
+
+def test_unused_output_branches_leave_unused_grads_none():
+    """Verify set_materialize_grads(False) keeps untouched parameters at grad=None."""
+    torch.manual_seed(13)
+    q = torch.randn(1, 8, 4, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, 8, 2, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    _oq, ok = fused_muse_qk_norm_rope(q, k, None, None, eps=1e-5, qk_scale=3.87)
+    ok.sum().backward()
+    assert q.grad is None and k.grad is not None
+
+    res = torch.randn(1, 8, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(1, 8, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    wp = torch.zeros(128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    wr = torch.zeros(128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    mid, _pre = fused_post_norm_res_pre_norm(res, x, wp, wr, 1e-8, 1e-5)
+    mid.sum().backward()
+    assert wr.grad is None and wp.grad is not None
 
 
 def test_selective_attn_only_gc_matches_full_gc_and_rng_state():
@@ -429,11 +472,11 @@ def test_selective_attn_only_gc_matches_full_gc_and_rng_state():
             losses_full.append(out.loss.item())
     rng_after_full = torch.cuda.get_rng_state()
 
-    # Force selective ckpt_attn_only on half the layers and none on the other half via monkeypatch of planner.
+    # Force selective ckpt_attn_only on half the layers and none on the other half, and also verify the live valve.
     n_layers = len(m_sel.base_model.model.model.language_model.layers)
     modes = ["ckpt_attn_only" if i % 2 == 0 else "none" for i in range(n_layers)]
     orig_plan = mg_mod._plan_adaptive_gc_modes
-    mg_mod._plan_adaptive_gc_modes = lambda _m, _e: (modes, 1 << 60, [0] * n_layers)
+    mg_mod._plan_adaptive_gc_modes = lambda _m, _e, **_kw: (modes, 1 << 60, [0] * n_layers)
     try:
         torch.cuda.set_rng_state(rng0)
         losses_sel = []
@@ -444,6 +487,13 @@ def test_selective_attn_only_gc_matches_full_gc_and_rng_state():
             opt_sel.step()
             losses_sel.append(out.loss.item())
         rng_after_sel = torch.cuda.get_rng_state()
+
+        # Trigger live memory safety valve (hard_cap=1 byte forces dynamic downgrade to full checkpointing).
+        mg_mod._plan_adaptive_gc_modes = lambda _m, _e, **_kw: (modes, 1, [1] * n_layers)
+        opt_sel.zero_grad()
+        valve_out = m_sel(input_ids=input_ids, labels=labels, use_cache=False, skip_logits=True)
+        valve_out.loss.backward()
+        assert torch.isfinite(valve_out.loss)
     finally:
         mg_mod._plan_adaptive_gc_modes = orig_plan
 
@@ -474,6 +524,7 @@ def run(ctx) -> dict:
         test_end_to_end_patched_tiny_muse_glimmer_lora_two_steps_and_save_reload,
     )
     record_check(checks, "selective_attn_only_gc_rng_and_parity", test_selective_attn_only_gc_matches_full_gc_and_rng_state)
+    record_check(checks, "unused_output_branches_grad_none", test_unused_output_branches_leave_unused_grads_none)
     return {"checks": checks}
 
 

@@ -4,10 +4,15 @@ chunked softcapped linear CE, and adaptive whole/selective-MLP gradient checkpoi
 
 from __future__ import annotations
 
+import functools
 import logging
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint
 from transformers.activations import SiLUActivation
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, slice_logits_to_keep
 from transformers.models.muse_glimmer import modeling_muse_glimmer
@@ -19,25 +24,27 @@ from halo.kernels.chunked_head_ce import (
     chunked_softcapped_linear_ce,
     warm_chunked_head_ce_kernel,
 )
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_norms import (
-    _is_plain_tensor,
     fused_centered_rms_norm,
     fused_muse_rms_norm,
     fused_post_norm_res_add,
     fused_post_norm_res_pre_norm,
+    is_plain_tensor,
     muse_glimmer_fast_enabled,
     warm_muse_norm_kernels,
 )
 from halo.kernels.muse_ops import (
-    _has_no_module_hooks,
     can_use_fused_qk_norm_rope,
     fused_muse_lora_linear,
     fused_muse_qk_norm_rope,
     fused_muse_sigmoid_gate,
     fused_muse_swiglu,
+    has_no_module_hooks,
     warm_muse_ops_kernels,
 )
-from halo.models.gradient_checkpointing import _declares_non_reentrant, patch_layer_forward
+from halo.models.gradient_checkpointing import declares_non_reentrant, patch_layer_forward
+from halo.models.introspection.config_access import text_config
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.runtime.ranks import get_global_world_size
@@ -59,6 +66,24 @@ _GC_SAFETY_MULT = 1.08
 _GC_FIXED_CUSHION_BYTES = 2 * (1024**3)
 
 _patched = False
+_tls = threading.local()
+
+
+@dataclass
+class MuseGlimmerChunkedCausalLMOutput(modeling_muse_glimmer.MuseGlimmerCausalLMOutputWithPast):
+    """Declared subclass so ``ModelOutput`` reconstruction (e.g. Accelerate fp16) preserves ``halo_loss_metrics``."""
+
+    halo_loss_metrics: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+
+@contextmanager
+def _chunked_ce_scope(active: bool):
+    prev = getattr(_tls, "chunked_ce_active", False)
+    _tls.chunked_ce_active = active
+    try:
+        yield
+    finally:
+        _tls.chunked_ce_active = prev
 
 
 def muse_glimmer_adaptive_gc_enabled() -> bool:
@@ -66,13 +91,28 @@ def muse_glimmer_adaptive_gc_enabled() -> bool:
     return env_flag("HALO_MUSE_GLIMMER_ADAPTIVE_GC", True)
 
 
+def _normalize_legacy_cache(cache, kwargs: dict):
+    if "past_key_values" in kwargs:
+        pkv = kwargs.pop("past_key_values")
+        if cache is None:
+            cache = pkv
+    return cache
+
+
+def _use_return_dict(model, kwargs: dict) -> bool:
+    rd = kwargs.get("return_dict")
+    if rd is not None:
+        return bool(rd)
+    return bool(getattr(model.config, "use_return_dict", True))
+
+
 def _is_stock_centered_norm(mod: nn.Module) -> bool:
     cls = modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm
     return (
         type(mod) is cls
         and "forward" not in mod.__dict__
-        and _has_no_module_hooks(mod)
-        and _is_plain_tensor(mod.weight)
+        and has_no_module_hooks(mod)
+        and is_plain_tensor(mod.weight)
     )
 
 
@@ -82,7 +122,7 @@ def _is_stock_weightless_qk_norm(mod: nn.Module) -> bool:
         type(mod) is cls
         and not mod.with_scale
         and "forward" not in mod.__dict__
-        and _has_no_module_hooks(mod)
+        and has_no_module_hooks(mod)
     )
 
 
@@ -103,8 +143,9 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     if (
         not muse_glimmer_fast_enabled()
         or not x.is_cuda
-        or not isinstance(self.act_fn, _SILU_TYPES)
-        or not _has_no_module_hooks(self.act_fn)
+        or type(self.act_fn) not in _SILU_TYPES
+        or "forward" in self.act_fn.__dict__
+        or not has_no_module_hooks(self.act_fn)
     ):
         return _UPSTREAM_MLP_FORWARD(self, x)
     gate = fused_muse_lora_linear(self.gate_proj, x)
@@ -121,7 +162,8 @@ def _attention_forward(
     cache=None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    if "past_key_values" in kwargs or not muse_glimmer_fast_enabled() or not hidden_states.is_cuda:
+    cache = _normalize_legacy_cache(cache, kwargs)
+    if not muse_glimmer_fast_enabled() or not hidden_states.is_cuda:
         return _UPSTREAM_ATTN_FORWARD(
             self,
             hidden_states=hidden_states,
@@ -265,7 +307,8 @@ def _decoder_layer_forward(
     cache=None,
     **kwargs,
 ) -> torch.Tensor:
-    if "past_key_values" in kwargs or not muse_glimmer_fast_enabled() or not hidden_states.is_cuda:
+    cache = _normalize_legacy_cache(cache, kwargs)
+    if not muse_glimmer_fast_enabled() or not hidden_states.is_cuda:
         return _UPSTREAM_DECODER_LAYER_FORWARD(
             self,
             hidden_states=hidden_states,
@@ -281,7 +324,6 @@ def _decoder_layer_forward(
         hard_cap = getattr(self, "_halo_gc_hard_cap", 0)
         est_bytes = getattr(self, "_halo_gc_est_bytes", 0)
         if hard_cap > 0 and torch.cuda.memory_allocated(hidden_states.device) + est_bytes > hard_cap:
-            # Live host-counter safety valve: fall back to full-layer checkpointing to prevent OOM.
             ckpt_fn = self._gradient_checkpointing_func
             return ckpt_fn(
                 lambda h: _run_decoder_layer_body(
@@ -320,30 +362,44 @@ def _decoder_layer_forward(
 
 
 def _is_plain_non_reentrant_gc(layer: nn.Module) -> bool:
-    """True when ``layer`` checkpoints with standard non-reentrant torch.utils.checkpoint (no activation offload)."""
+    """True only for stock non-reentrant ``torch.utils.checkpoint.checkpoint`` (declines offload and StepMemoryProbe)."""
     if not getattr(layer, "gradient_checkpointing", False):
         return False
     ckpt_fn = getattr(layer, "_gradient_checkpointing_func", None)
-    if ckpt_fn is None or not _declares_non_reentrant(ckpt_fn):
+    if ckpt_fn is None or not declares_non_reentrant(ckpt_fn):
         return False
-    # Offload wraps checkpoint with a context_fn kwarg; decline offload so host-offload policies stay intact.
+    # Unwrap only Halo's scoped_checkpoint_func; any other wrapper (save_on_cpu offload, StepMemoryProbe._measuring)
+    # is preserved untouched.
     fn = ckpt_fn
-    while (wrapped := getattr(fn, "__wrapped__", None)) is not None:
-        fn = wrapped
-    return getattr(fn, "keywords", {}).get("context_fn") is None
+    if getattr(fn, "_ep_scoped", False) and hasattr(fn, "__wrapped__"):
+        # StepMemoryProbe._measuring uses functools.wraps so it inherits _ep_scoped; decline bound methods.
+        if getattr(fn, "__self__", None) is not None or ".<locals>.measuring" in getattr(fn, "__qualname__", ""):
+            return False
+        fn = fn.__wrapped__
+    return (
+        isinstance(fn, functools.partial)
+        and fn.func is torch.utils.checkpoint.checkpoint
+        and fn.keywords.get("use_reentrant") is False
+        and fn.keywords.get("context_fn") is None
+    )
 
 
-def _plan_adaptive_gc_modes(model, inputs_embeds: torch.Tensor) -> tuple[list[str], int, list[int]] | None:
-    """Compute per-layer GC modes (``'none'``, ``'ckpt_attn_only'``, or ``'full'``) from live CUDA headroom.
+def _plan_adaptive_gc_modes(
+    model, inputs_embeds: torch.Tensor, *, cache=None, use_cache: bool | None = None
+) -> tuple[list[str], int, list[int]] | None:
+    """Compute per-layer GC modes (``'none'``, ``'ckpt_attn_only'``, or ``'full'``) from available device memory.
 
-    Returns ``(modes, hard_cap_bytes, est_bytes_per_layer)`` or ``None`` if adaptive GC does not apply.
+    Only activates on single-GPU bf16 chunked-CE training forwards with no cache and stock non-reentrant GC.
     """
     if (
         not model.training
         or not torch.is_grad_enabled()
         or not muse_glimmer_adaptive_gc_enabled()
+        or not getattr(_tls, "chunked_ce_active", False)
+        or cache is not None
+        or use_cache
         or not inputs_embeds.is_cuda
-        or not _is_plain_tensor(inputs_embeds)
+        or not is_plain_tensor(inputs_embeds)
         or inputs_embeds.dtype != torch.bfloat16
         or get_global_world_size() != 1
         or torch.compiler.is_compiling()
@@ -357,27 +413,25 @@ def _plan_adaptive_gc_modes(model, inputs_embeds: torch.Tensor) -> tuple[list[st
         return None
     n_layers = len(layers)
     decoder_cls = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
-    # Only relax when ALL layers are uniformly checkpointed (preserves explicit every_n_layers or disabled GC).
     if not all(type(layer) is decoder_cls and _is_plain_non_reentrant_gc(layer) for layer in layers):
         return None
 
     device = inputs_embeds.device
-    total_bytes = torch.cuda.get_device_properties(device).total_memory
-    target_cap = int(total_bytes * _GC_TARGET_FRACTION)
-    hard_cap = int(total_bytes * _GC_HARD_CAP_FRACTION)
+    free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+    reserved_bytes = torch.cuda.memory_reserved(device)
+    non_torch_bytes = max(0, (total_bytes - free_bytes) - reserved_bytes)
+    target_cap = max(0, int(total_bytes * _GC_TARGET_FRACTION) - non_torch_bytes)
+    hard_cap = max(0, int(total_bytes * _GC_HARD_CAP_FRACTION) - non_torch_bytes)
 
-    # Cache static parameter/trainable byte sizes on the model instance once.
-    cached_sizes = getattr(model, "_halo_param_byte_sizes", None)
-    if cached_sizes is None:
-        total_p_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
+    train_p_bytes = getattr(model, "_halo_train_param_bytes", None)
+    if train_p_bytes is None:
         train_p_bytes = sum(p.numel() * p.element_size() for p in model.parameters() if p.requires_grad)
-        cached_sizes = (total_p_bytes, train_p_bytes)
-        model._halo_param_byte_sizes = cached_sizes
-    total_p_bytes, train_p_bytes = cached_sizes
+        model._halo_train_param_bytes = train_p_bytes
 
     live_alloc = torch.cuda.memory_allocated(device)
-    # On step 1 (before first optimizer step), reserve memory for AdamW moments (up to ~6x trainable bf16 bytes).
-    opt_reserve = (6 * train_p_bytes) if live_alloc < total_p_bytes + 4 * train_p_bytes else 0
+    # On the first training forward (before step-1 optimizer moments exist), reserve ~6x trainable bf16 bytes.
+    opt_reserve = 0 if getattr(model, "_halo_gc_step_seen", False) else (6 * train_p_bytes)
+    model._halo_gc_step_seen = True
 
     n_tokens = int(inputs_embeds.shape[0] * inputs_embeds.shape[1])
     text_cfg = model.config.text_config
@@ -389,13 +443,12 @@ def _plan_adaptive_gc_modes(model, inputs_embeds: torch.Tensor) -> tuple[list[st
     q_dim = num_q * head_dim
     kv_dim = num_kv * head_dim
 
-    # Base checkpointed-step overhead: N boundary inputs + working tile (chunked head + 1-layer backward + FA4).
+    # Base checkpointed-step overhead: N boundary inputs + chunked-head & 1-layer backward working tile.
     boundary_bytes = n_layers * n_tokens * hidden * 2
     working_bytes = int(0.48 * (n_tokens / 1024.0) * (1024**3)) + _GC_FIXED_CUSHION_BYTES
     base_est = live_alloc + opt_reserve + boundary_bytes + working_bytes
     avail = max(0, target_cap - base_est)
 
-    # Incremental activation bytes saved when uncheckpointing MLP only vs full layer (with zero-z LoRA).
     attn_bytes_per_tok = 9 * hidden + 13 * q_dim + 8 * kv_dim + 4 * num_q
     mlp_bytes_per_tok = 6 * hidden + 7 * inter
     cost_attn = int(_GC_SAFETY_MULT * n_tokens * attn_bytes_per_tok)
@@ -406,9 +459,7 @@ def _plan_adaptive_gc_modes(model, inputs_embeds: torch.Tensor) -> tuple[list[st
         return None
 
     if n_layers * cost_full <= avail:
-        modes = ["none"] * n_layers
-        est = [cost_full] * n_layers
-        return modes, hard_cap, est
+        return ["none"] * n_layers, hard_cap, [cost_full] * n_layers
 
     if n_layers * cost_mlp <= avail:
         modes = ["ckpt_attn_only"] * n_layers
@@ -416,7 +467,6 @@ def _plan_adaptive_gc_modes(model, inputs_embeds: torch.Tensor) -> tuple[list[st
         surplus = avail - n_layers * cost_mlp
         n_full = min(n_layers, surplus // max(cost_attn, 1))
         if n_full > 0:
-            # Prioritize full-attention layers first because FA4 recompute scales quadratically with sequence length.
             layer_types = getattr(text_cfg, "layer_types", ())
             priority = [i for i in range(n_layers) if i < len(layer_types) and layer_types[i] == "full_attention"]
             priority += [i for i in range(n_layers) if i not in set(priority)]
@@ -428,10 +478,9 @@ def _plan_adaptive_gc_modes(model, inputs_embeds: torch.Tensor) -> tuple[list[st
     n_mlp = min(n_layers, avail // cost_mlp)
     modes = ["full"] * n_layers
     est = [0] * n_layers
-    if n_mlp > 0:
-        for idx in range(n_mlp):
-            modes[idx] = "ckpt_attn_only"
-            est[idx] = cost_mlp
+    for idx in range(n_mlp):
+        modes[idx] = "ckpt_attn_only"
+        est[idx] = cost_mlp
     return modes, hard_cap, est
 
 
@@ -450,7 +499,7 @@ def _model_forward(
     mm_encoder_outputs=None,
     **kwargs,
 ):
-    # Pure-text CUDA fast path: avoid cloning input_ids + masked index_put_ and apply adaptive GC when eligible.
+    cache = _normalize_legacy_cache(cache, kwargs)
     if (
         muse_glimmer_fast_enabled()
         and inputs_embeds is None
@@ -459,14 +508,13 @@ def _model_forward(
         and pixel_values is None
         and pixel_values_videos is None
         and mm_encoder_outputs is None
-        and "past_key_values" not in kwargs
-        and kwargs.get("return_dict", True) is not False
+        and _use_return_dict(self, kwargs)
     ):
         multimodal_mask = (input_ids == self.config.image_token_id) | (input_ids == self.config.video_token_id)
         llm_input_ids = torch.where(multimodal_mask, 0, input_ids)
         inputs_embeds = self.get_input_embeddings()(llm_input_ids)
 
-        gc_plan = _plan_adaptive_gc_modes(self, inputs_embeds)
+        gc_plan = _plan_adaptive_gc_modes(self, inputs_embeds, cache=cache, use_cache=use_cache)
         if gc_plan is not None:
             modes, hard_cap, est_list = gc_plan
             layers = self.language_model.layers
@@ -525,22 +573,35 @@ def _model_forward(
     )
 
 
-def _can_use_chunked_head_ce(model, hidden_states: torch.Tensor, labels: torch.Tensor, logits_to_keep) -> bool:
+def _has_stock_loss_and_head(model, logits_to_keep, kwargs: dict) -> bool:
     if not chunked_head_ce_enabled() or torch.compiler.is_compiling():
         return False
     if type(logits_to_keep) is not int or logits_to_keep != 0:
         return False
-    head = model.lm_head
+    if "shift_labels" in kwargs or kwargs.get("ignore_index", LABEL_IGNORE_INDEX) != LABEL_IGNORE_INDEX:
+        return False
     if (
-        type(head) is not nn.Linear
-        or not _has_no_module_hooks(head)
-        or not _is_plain_tensor(head.weight)
-        or (head.bias is not None and not _is_plain_tensor(head.bias))
+        "loss_function" in model.__dict__
+        or type(model).loss_function is not modeling_muse_glimmer.MuseGlimmerForConditionalGeneration.loss_function
     ):
         return False
+    head = model.lm_head
+    return (
+        type(head) is nn.Linear
+        and "forward" not in head.__dict__
+        and has_no_module_hooks(head)
+        and is_plain_tensor(head.weight)
+        and (head.bias is None or is_plain_tensor(head.bias))
+    )
+
+
+def _can_use_chunked_head_ce(model, hidden_states: torch.Tensor, labels: torch.Tensor, logits_to_keep, kwargs: dict) -> bool:
+    if not _has_stock_loss_and_head(model, logits_to_keep, kwargs):
+        return False
+    head = model.lm_head
     return (
         hidden_states.is_cuda
-        and _is_plain_tensor(hidden_states)
+        and is_plain_tensor(hidden_states)
         and hidden_states.device == head.weight.device
         and hidden_states.ndim == 3
         and labels.ndim == 2
@@ -568,13 +629,13 @@ def _causal_lm_forward(
     return_token_accuracy: bool = False,
     **kwargs,
 ):
+    cache = _normalize_legacy_cache(cache, kwargs)
     if (
         not skip_logits
         or labels is None
-        or not chunked_head_ce_enabled()
-        or kwargs.get("return_dict", True) is False
+        or not _use_return_dict(self, kwargs)
         or kwargs.get("output_logits", False)
-        or "past_key_values" in kwargs
+        or not _has_stock_loss_and_head(self, logits_to_keep, kwargs)
     ):
         return _UPSTREAM_CAUSAL_LM_FORWARD(
             self,
@@ -595,23 +656,29 @@ def _causal_lm_forward(
         )
 
     num_items_in_batch = kwargs.pop("num_items_in_batch", None)
-    outputs = self.model(
-        input_ids=input_ids,
-        pixel_values=pixel_values,
-        image_grid_thw=image_grid_thw,
-        pixel_values_videos=pixel_values_videos,
-        video_grid_thw=video_grid_thw,
-        attention_mask=attention_mask,
-        position_ids=position_ids,
-        cache=cache,
-        inputs_embeds=inputs_embeds,
-        use_cache=use_cache,
-        mm_encoder_outputs=mm_encoder_outputs,
-        **kwargs,
+    chunked_eligible_head = (
+        labels.ndim == 2
+        and labels.shape[1] >= 2
+        and self.lm_head.weight.is_cuda
     )
+    with _chunked_ce_scope(chunked_eligible_head):
+        outputs = self.model(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            pixel_values_videos=pixel_values_videos,
+            video_grid_thw=video_grid_thw,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            mm_encoder_outputs=mm_encoder_outputs,
+            **kwargs,
+        )
     hidden_states = outputs.last_hidden_state
 
-    if _can_use_chunked_head_ce(self, hidden_states, labels, logits_to_keep):
+    if _can_use_chunked_head_ce(self, hidden_states, labels, logits_to_keep, kwargs):
         text_cfg = self.config.text_config
         shift_hidden = hidden_states[:, :-1, :]
         shift_labels = labels[:, 1:]
@@ -625,8 +692,9 @@ def _causal_lm_forward(
             softcap_in_input_dtype=True,
             denom=num_items_in_batch,
             return_metrics=return_token_accuracy,
+            clamp_empty_denom=(num_items_in_batch is not None),
         )
-        out = modeling_muse_glimmer.MuseGlimmerCausalLMOutputWithPast(
+        return MuseGlimmerChunkedCausalLMOutput(
             loss=res.loss,
             logits=None,
             cache=outputs.cache,
@@ -634,10 +702,10 @@ def _causal_lm_forward(
             attentions=outputs.attentions,
             image_outputs=outputs.image_outputs,
             video_outputs=outputs.video_outputs,
+            halo_loss_metrics=(
+                (res.correct_tokens, res.entropy_sum, res.valid_tokens) if return_token_accuracy else None
+            ),
         )
-        if return_token_accuracy:
-            out.halo_loss_metrics = (res.correct_tokens, res.entropy_sum, res.valid_tokens)
-        return out
 
     hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
     logits = self.lm_head(hidden_states)
@@ -664,9 +732,9 @@ setattr(_causal_lm_forward, HALO_CHUNKED_CE_MARKER, True)
 
 
 def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
-    """Compile all Muse Glimmer Triton kernels at load time on the model's device/dtype without advancing RNG."""
+    """Compile all Muse Glimmer Triton kernels at load time on the model's exact dims without advancing RNG."""
     base = base_transformers_model(model)
-    if not isinstance(base, modeling_muse_glimmer.MuseGlimmerForConditionalGeneration):
+    if not isinstance(base, modeling_muse_glimmer.MuseGlimmerPreTrainedModel):
         return
     try:
         param = next(base.parameters())
@@ -676,32 +744,35 @@ def _warm_muse_glimmer_kernels(model: nn.Module) -> None:
     if device.type != "cuda":
         return
     dtype = param.dtype
-    text_cfg = base.config.text_config
+    text_cfg = text_config(base.config)
     hidden_size = int(text_cfg.hidden_size)
-    head_dim = int(getattr(text_cfg, "head_dim", hidden_size // text_cfg.num_attention_heads))
-    norm_trainable = any(
-        p.requires_grad
-        for m in base.modules()
-        if isinstance(
-            m, (modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm, modeling_muse_glimmer.MuseGlimmerRMSNorm)
-        )
-        for p in m.parameters(recurse=False)
-    )
+    num_q_heads = int(text_cfg.num_attention_heads)
+    num_kv_heads = int(text_cfg.num_key_value_heads)
+    head_dim = int(getattr(text_cfg, "head_dim", hidden_size // num_q_heads))
+
+    # Warm BOTH frozen (LoRA) and trainable (full FT) norm backward kernels because warm-up runs before PEFT freezing.
     warm_muse_norm_kernels(
         device=device,
         hidden_size=hidden_size,
         head_dim=head_dim,
         dtype=dtype,
-        weight_requires_grad=norm_trainable,
+        weight_requires_grad=None,
     )
-    warm_muse_ops_kernels(device=device, head_dim=head_dim, dtype=dtype)
-    warm_chunked_head_ce_kernel(
+    warm_muse_ops_kernels(
         device=device,
+        head_dim=head_dim,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
         dtype=dtype,
-        softcap=text_cfg.final_logit_softcapping,
-        logit_scale=text_cfg.output_multiplier,
-        softcap_in_input_dtype=True,
     )
+    if hasattr(base, "lm_head"):
+        warm_chunked_head_ce_kernel(
+            device=device,
+            dtype=dtype,
+            softcap=text_cfg.final_logit_softcapping,
+            logit_scale=text_cfg.output_multiplier,
+            softcap_in_input_dtype=True,
+        )
 
 
 def apply_muse_glimmer_patches() -> None:

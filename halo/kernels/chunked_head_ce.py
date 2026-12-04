@@ -294,20 +294,22 @@ def _chunk_ce_eager_reference(
     return loss_sum, correct_sum, entropy_sum, d_raw
 
 
-def _scale_saved_grad(grad: torch.Tensor | None, scale_f32: torch.Tensor) -> torch.Tensor | None:
+def _scale_saved_grad(grad: torch.Tensor | None, scale_f32: torch.Tensor, target_dtype: torch.dtype | None = None) -> torch.Tensor | None:
     """Scale a saved gradient by ``grad_loss`` without fp16 overflow under GradScaler (e.g. scale=65536)."""
     if grad is None:
         return None
-    if grad.dtype == torch.float16:
-        out = torch.empty_like(grad)
-        flat_in = grad.reshape(-1)
+    out_dtype = grad.dtype if target_dtype is None else target_dtype
+    if out_dtype == torch.float16:
+        src = grad.contiguous()
+        out = torch.empty(src.shape, device=src.device, dtype=torch.float16)
+        flat_in = src.reshape(-1)
         flat_out = out.reshape(-1)
-        step = _FP16_SCALE_ROWS * max(grad.shape[-1] if grad.ndim >= 2 else 1, 1)
+        step = _FP16_SCALE_ROWS * max(src.shape[-1] if src.ndim >= 2 else 1, 1)
         for start in range(0, flat_in.numel(), step):
             end = min(start + step, flat_in.numel())
             flat_out[start:end].copy_(flat_in[start:end].float() * scale_f32)
         return out
-    return grad * scale_f32.to(grad.dtype)
+    return (grad.float() * scale_f32).to(out_dtype) if grad.dtype != out_dtype else grad * scale_f32.to(out_dtype)
 
 
 class _ChunkedSoftcappedLinearCE(torch.autograd.Function):
@@ -509,8 +511,19 @@ class _ChunkedSoftcappedLinearCE(torch.autograd.Function):
                             grad_bias_acc.add_(d_raw.float().sum(dim=0))
 
         loss = loss_sum * inv_denom
-        grad_weight = grad_weight_acc.to(weight.dtype) if grad_weight_acc is not None else None
-        grad_bias = grad_bias_acc.to(bias.dtype) if grad_bias_acc is not None else None
+        # Under fp16 deferred normalization, keep summed dW/dB in fp32 until backward divides by denom (avoids >65504 overflow).
+        grad_weight = (
+            grad_weight_acc
+            if (grad_weight_acc is not None and defer_inv_denom)
+            else (grad_weight_acc.to(weight.dtype) if grad_weight_acc is not None else None)
+        )
+        grad_bias = (
+            grad_bias_acc
+            if (grad_bias_acc is not None and defer_inv_denom)
+            else (grad_bias_acc.to(bias.dtype) if grad_bias_acc is not None else None)
+        )
+        ctx.weight_dtype = weight.dtype
+        ctx.bias_dtype = bias.dtype if bias is not None else None
         ctx.save_for_backward(grad_hidden, grad_weight, grad_bias, inv_denom if defer_inv_denom else None)
         if return_metrics:
             ctx.mark_non_differentiable(correct_sum, entropy_sum)
@@ -525,8 +538,8 @@ class _ChunkedSoftcappedLinearCE(torch.autograd.Function):
         if deferred_inv_denom is not None:
             scale = scale * deferred_inv_denom.reshape(()).to(torch.float32)
         gh = _scale_saved_grad(grad_hidden, scale)
-        gw = _scale_saved_grad(grad_weight, scale)
-        gb = _scale_saved_grad(grad_bias, scale)
+        gw = _scale_saved_grad(grad_weight, scale, target_dtype=ctx.weight_dtype)
+        gb = _scale_saved_grad(grad_bias, scale, target_dtype=ctx.bias_dtype)
         return gh, gw, gb, None, None, None, None, None, None, None, None, None
 
 

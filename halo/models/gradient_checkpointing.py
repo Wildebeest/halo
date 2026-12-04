@@ -211,12 +211,15 @@ def patch_layer_forward(owner: type, forward: Callable) -> None:
         GradientCheckpointingLayer.__init_subclass__.__func__(owner)
 
 
-def _declares_non_reentrant(checkpoint_func: Callable) -> bool:
+def declares_non_reentrant(checkpoint_func: Callable) -> bool:
     """Read through :func:`scoped_checkpoint_func` to the ``partial`` transformers installs. A function that declares
     nothing counts as reentrant, as the input it then gets changes no gradient under a non-reentrant one."""
     while (wrapped := getattr(checkpoint_func, "__wrapped__", None)) is not None:
         checkpoint_func = wrapped
     return getattr(checkpoint_func, "keywords", {}).get("use_reentrant") is False
+
+
+_declares_non_reentrant = declares_non_reentrant
 
 
 def _with_gradient_carrying_input(layer: GradientCheckpointingLayer, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
